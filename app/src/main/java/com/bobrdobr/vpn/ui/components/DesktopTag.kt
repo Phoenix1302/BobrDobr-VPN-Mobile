@@ -15,6 +15,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.bobrdobr.vpn.ui.theme.NeonCyan
+import com.bobrdobr.vpn.ui.theme.NeonEmerald
 
 @Composable
 fun DesktopTag(
@@ -36,7 +38,27 @@ fun DesktopTag(
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace
-            )
+            ),
+            maxLines = 1,
+            softWrap = false
         )
     }
+}
+
+@Composable
+fun RoutingModeTag(
+    routingMode: String?,
+    modifier: Modifier = Modifier
+) {
+    val normalized = routingMode?.trim()?.lowercase() ?: return
+    val (label, color) = when (normalized) {
+        "full" -> "full" to NeonEmerald
+        "split" -> "split" to NeonCyan
+        else -> return
+    }
+    DesktopTag(
+        label = label,
+        color = color,
+        modifier = modifier
+    )
 }

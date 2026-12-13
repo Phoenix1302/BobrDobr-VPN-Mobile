@@ -1,9 +1,11 @@
 package com.bobrdobr.vpn.subscription
 
+import com.bobrdobr.vpn.ui.model.ServerProfile
 import org.bobrdobr.vpn.core.model.VpnProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -128,7 +130,7 @@ class SubscriptionParserTest {
               "user": {
                 "username": "Egor",
                 "role": "user",
-                "expires_at": "2026-12-04T23:59:59"
+                "expires_at": "2099-12-31T23:59:59"
               },
               "server": {
                 "host": "bobr.netphoenix.ru",
@@ -237,7 +239,7 @@ class SubscriptionParserTest {
               "user": {
                 "username": "Egor",
                 "role": "user",
-                "expires_at": "2026-12-04T23:59:59"
+                "expires_at": "2099-12-31T23:59:59"
               },
               "server": {
                 "host": "bobr.netphoenix.ru",
@@ -346,5 +348,98 @@ class SubscriptionParserTest {
         assertEquals("split", ocJson.getString("group"))
         assertEquals("bobr.netphoenix.ru", ocJson.getString("server"))
         assertEquals(443, ocJson.getInt("port"))
+    }
+
+    @Test
+    fun testRoutingModeResolutionAndFallbackPrecedence() {
+        val payload = """
+            {
+              "status": "active",
+              "connections": [
+                {
+                  "id": 1,
+                  "proto": "awg",
+                  "name": "AWG Explicit Split",
+                  "mode": "full",
+                  "routing_mode": "split",
+                  "endpoint": "bobr.netphoenix.ru:51820"
+                },
+                {
+                  "id": 2,
+                  "proto": "ocserv",
+                  "name": "OC Explicit Full",
+                  "host": "bobr.netphoenix.ru",
+                  "port": 443,
+                  "mode": "fullde",
+                  "routing_mode": "full",
+                  "group": "fullde"
+                },
+                {
+                  "id": 3,
+                  "proto": "awg",
+                  "name": "AWG Legacy Mode Fullde",
+                  "mode": "fullde",
+                  "endpoint": "bobr.netphoenix.ru:51820"
+                },
+                {
+                  "id": 4,
+                  "proto": "ocserv",
+                  "name": "OC Legacy Group Fullde",
+                  "host": "bobr.netphoenix.ru",
+                  "port": 443,
+                  "group": "fullde"
+                },
+                {
+                  "id": 5,
+                  "proto": "ocserv",
+                  "name": "OC Legacy Group Split",
+                  "host": "bobr.netphoenix.ru",
+                  "port": 443,
+                  "routing_mode": "",
+                  "group": "split"
+                },
+                {
+                  "id": 6,
+                  "proto": "awg",
+                  "name": "AWG No Mode",
+                  "endpoint": "bobr.netphoenix.ru:51820"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val info = SubscriptionParser.parse(payload, "https://bobr.netphoenix.ru/api/v1/sub/tok")
+        assertEquals(6, info.profiles.size)
+
+        // 1. Explicit routing_mode takes priority over legacy mode
+        assertEquals("split", info.profiles[0].routingMode)
+        val p0RoundTrip = ServerProfile.fromJson(info.profiles[0].toServerProfile().toJson())
+        assertEquals("split", p0RoundTrip.routingMode)
+        assertEquals("split", p0RoundTrip.effectiveRoutingMode)
+
+        // 2. Explicit routing_mode = "full" for ocserv
+        assertEquals("full", info.profiles[1].routingMode)
+        val p1RoundTrip = ServerProfile.fromJson(info.profiles[1].toServerProfile().toJson())
+        assertEquals("full", p1RoundTrip.routingMode)
+        assertEquals("full", p1RoundTrip.effectiveRoutingMode)
+
+        // 3. Fallback to legacy mode ("fullde" -> "full") when routing_mode is absent
+        assertEquals("full", info.profiles[2].routingMode)
+
+        // 4. Fallback to ocserv group == "fullde" -> "full" when routing_mode and mode are absent
+        assertEquals("full", info.profiles[3].routingMode)
+
+        // 5. Fallback to ocserv group == "split" when routing_mode is empty string
+        assertEquals("split", info.profiles[4].routingMode)
+
+        // 6. Missing routing_mode, mode, and group yields null
+        assertNull(info.profiles[5].routingMode)
+        assertNull(info.profiles[5].toServerProfile().effectiveRoutingMode)
+
+        // 7. Cached profile from older version (routingMode = null) falls back to rawConfigJson
+        val legacyCachedJson = info.profiles[3].toServerProfile().toJson().apply { remove("routingMode") }
+        val legacyRestored = ServerProfile.fromJson(legacyCachedJson)
+        assertNull(legacyRestored.routingMode)
+        assertEquals("full", legacyRestored.effectiveRoutingMode)
     }
 }

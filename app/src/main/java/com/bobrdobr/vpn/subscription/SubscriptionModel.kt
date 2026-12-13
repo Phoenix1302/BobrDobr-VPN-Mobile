@@ -120,6 +120,7 @@ data class SubscriptionProfile(
     val password: String? = null,
     val group: String? = null,
     val secret: String? = null,
+    val routingMode: String? = null,
     val rawConfigJson: String = "{}"
 ) {
     fun toServerProfile(): ServerProfile {
@@ -141,6 +142,7 @@ data class SubscriptionProfile(
             password = password,
             group = group,
             secret = secret ?: group,
+            routingMode = routingMode,
             isFromSubscription = true,
             rawConfigJson = rawConfigJson
         )
@@ -166,8 +168,61 @@ fun ServerProfile.toSubscriptionProfile(): SubscriptionProfile {
         password = password,
         group = group,
         secret = secret,
+        routingMode = routingMode,
         rawConfigJson = rawConfigJson ?: "{}"
     )
+}
+
+/**
+ * Resolves unified tunnel routing mode ("full" or "split") from subscription/profile fields.
+ *
+ * Precedence:
+ * 1. Explicit `routing_mode` ("full" / "split")
+ * 2. Legacy `mode` ("full" / "fullde" -> "full", "split" -> "split")
+ * 3. Legacy `ocserv` `group` ("fullde" / "full" -> "full", "split" -> "split")
+ */
+fun resolveRoutingMode(
+    routingMode: String? = null,
+    mode: String? = null,
+    group: String? = null,
+    isOcserv: Boolean = false,
+    rawConfigJson: String? = null
+): String? {
+    fun normalizeRoutingMode(value: String?): String? = when (value?.trim()?.lowercase()) {
+        "full" -> "full"
+        "split" -> "split"
+        else -> null
+    }
+
+    fun normalizeLegacyMode(value: String?): String? = when (value?.trim()?.lowercase()) {
+        "full", "fullde" -> "full"
+        "split" -> "split"
+        else -> null
+    }
+
+    normalizeRoutingMode(routingMode)?.let { return it }
+
+    var jsonMode: String? = null
+    var jsonGroup: String? = null
+    if (!rawConfigJson.isNullOrBlank() && rawConfigJson.trimStart().startsWith("{")) {
+        try {
+            val obj = org.json.JSONObject(rawConfigJson)
+            normalizeRoutingMode(
+                obj.optString("routing_mode", "").ifBlank { obj.optString("routingMode", "") }
+            )?.let { return it }
+            jsonMode = obj.optString("mode", "").ifBlank { null }
+            jsonGroup = obj.optString("group", "").ifBlank { null }
+        } catch (_: Exception) {
+        }
+    }
+
+    normalizeLegacyMode(mode ?: jsonMode)?.let { return it }
+
+    if (isOcserv) {
+        normalizeLegacyMode(group ?: jsonGroup)?.let { return it }
+    }
+
+    return null
 }
 
 /**

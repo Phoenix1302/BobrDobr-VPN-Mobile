@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -56,6 +58,7 @@ import com.bobrdobr.vpn.ui.theme.neonGlow
  * CyberServerCard: High-tech server selection card.
  * Displays country flag, location, endpoint, protocol badge, ping latency, and neon selection glow.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CyberServerCard(
     server: ServerProfile,
@@ -205,24 +208,41 @@ fun CyberServerCard(
                         Spacer(modifier = Modifier.height(4.dp))
 
                         // Protocol, Tag & Ping Badges Row
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             // Protocol badge
-                            ProtocolBadge(protocol = server.protocol)
+                            ProtocolBadge(
+                                protocol = server.protocol,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
 
                             if (server.isFromSubscription) {
-                                Spacer(modifier = Modifier.width(6.dp))
-                                DesktopTag(label = "sub", color = NeonPurple)
+                                DesktopTag(
+                                    label = "sub",
+                                    color = NeonPurple,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
                             } else if (server.isCustom) {
-                                Spacer(modifier = Modifier.width(6.dp))
-                                DesktopTag(label = "custom", color = NeonAmber)
+                                DesktopTag(
+                                    label = "custom",
+                                    color = NeonAmber,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
                             }
+
+                            RoutingModeTag(
+                                routingMode = server.effectiveRoutingMode,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
 
                             // Ping badge (only when ping is measured > 0)
                             if (server.pingMs > 0) {
-                                Spacer(modifier = Modifier.width(8.dp))
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
+                                        .align(Alignment.CenterVertically)
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(pingColor.copy(alpha = 0.12f))
                                         .padding(horizontal = 6.dp, vertical = 2.dp)

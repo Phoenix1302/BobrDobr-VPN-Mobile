@@ -24,6 +24,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -99,6 +101,7 @@ import com.bobrdobr.vpn.ui.components.DamStatusBar
 import com.bobrdobr.vpn.ui.components.DesktopTag
 import com.bobrdobr.vpn.ui.components.HydroTelemetryBar
 import com.bobrdobr.vpn.ui.components.ProtocolBadge
+import com.bobrdobr.vpn.ui.components.RoutingModeTag
 import com.bobrdobr.vpn.ui.components.SubscriptionAlertToast
 import com.bobrdobr.vpn.ui.components.EasterParticleData
 import com.bobrdobr.vpn.ui.components.EasterParticleItem
@@ -598,6 +601,7 @@ fun DashboardScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QuickServerSwitchDialog(
     servers: List<ServerProfile>,
@@ -706,14 +710,31 @@ private fun QuickServerSwitchDialog(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    ProtocolBadge(protocol = server.protocol)
+                                    ProtocolBadge(
+                                        protocol = server.protocol,
+                                        modifier = Modifier.align(Alignment.CenterVertically)
+                                    )
                                     if (server.isFromSubscription) {
-                                        DesktopTag(label = "sub", color = NeonPurple)
+                                        DesktopTag(
+                                            label = "sub",
+                                            color = NeonPurple,
+                                            modifier = Modifier.align(Alignment.CenterVertically)
+                                        )
+                                    } else if (server.isCustom) {
+                                        DesktopTag(
+                                            label = "custom",
+                                            color = NeonAmber,
+                                            modifier = Modifier.align(Alignment.CenterVertically)
+                                        )
                                     }
+                                    RoutingModeTag(
+                                        routingMode = server.effectiveRoutingMode,
+                                        modifier = Modifier.align(Alignment.CenterVertically)
+                                    )
                                 }
                             }
                         }

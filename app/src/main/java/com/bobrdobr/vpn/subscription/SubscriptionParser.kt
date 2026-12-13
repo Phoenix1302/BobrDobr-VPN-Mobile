@@ -195,13 +195,22 @@ object SubscriptionParser {
         val protoStr = obj.optString("proto", obj.optString("protocol", "awg")).lowercase()
 
         val isOcserv = protoStr.contains("openconnect") || protoStr.contains("ocserv") || protoStr.contains("anyconnect")
+        val rawRoutingMode = obj.optString("routing_mode", "").ifBlank { obj.optString("routingMode", "") }
+        val rawMode = obj.optString("mode", "")
+        val rawGroup = obj.optString("group", "")
+        val resolvedRoutingMode = resolveRoutingMode(
+            routingMode = rawRoutingMode,
+            mode = rawMode,
+            group = rawGroup,
+            isOcserv = isOcserv
+        )
 
         if (isOcserv) {
             // ocserv AnyConnect profile
             val uriStr = obj.optString("uri", "")
             val username = obj.optString("username", "")
             val password = obj.optString("password", "")
-            val group = obj.optString("group", "split")
+            val group = rawGroup.ifBlank { "split" }
 
             // Extract camouflage secret from camouflage object, URI query (e.g. ?secret=...), or direct secret field
             val camoObj = obj.optJSONObject("camouflage")
@@ -284,6 +293,7 @@ object SubscriptionParser {
                 password = password,
                 group = group,
                 secret = secret,
+                routingMode = resolvedRoutingMode,
                 rawConfigJson = obj.toString()
             )
         } else {
@@ -369,6 +379,7 @@ object SubscriptionParser {
                 isRecommended = index == 0,
                 dnsServers = dnsList,
                 configText = configText,
+                routingMode = resolvedRoutingMode,
                 rawConfigJson = obj.toString()
             )
         }

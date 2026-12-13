@@ -2,6 +2,7 @@ package com.bobrdobr.vpn.ui.model
 
 import com.bobrdobr.vpn.config.ConfigValidator
 import com.bobrdobr.vpn.config.ValidationResult
+import com.bobrdobr.vpn.subscription.resolveRoutingMode
 import org.bobrdobr.vpn.core.model.CidrRoute
 import org.bobrdobr.vpn.core.model.TunnelConfig
 import org.bobrdobr.vpn.core.model.VpnProtocol
@@ -29,10 +30,18 @@ data class ServerProfile(
     val password: String? = null,
     val group: String? = null,
     val secret: String? = null,
+    val routingMode: String? = null,
     val isCustom: Boolean = false,
     val isFromSubscription: Boolean = false,
     val rawConfigJson: String? = null
 ) {
+    val effectiveRoutingMode: String?
+        get() = resolveRoutingMode(
+            routingMode = routingMode,
+            group = if (!rawConfigJson.isNullOrBlank()) null else group,
+            isOcserv = protocol == VpnProtocol.OPENCONNECT,
+            rawConfigJson = rawConfigJson
+        )
     fun toTunnelConfig(): TunnelConfig {
         var ipv4 = "10.8.0.2"
         var prefix = 32
@@ -184,6 +193,7 @@ data class ServerProfile(
             password?.let { put("password", it) }
             group?.let { put("group", it) }
             secret?.let { put("secret", it) }
+            routingMode?.let { put("routingMode", it) }
             put("isCustom", isCustom)
             put("isFromSubscription", isFromSubscription)
             rawConfigJson?.let { put("rawConfigJson", it) }
@@ -225,6 +235,11 @@ data class ServerProfile(
                 password = if (obj.has("password") && !obj.isNull("password")) obj.getString("password") else null,
                 group = if (obj.has("group") && !obj.isNull("group")) obj.getString("group") else null,
                 secret = if (obj.has("secret") && !obj.isNull("secret")) obj.getString("secret") else null,
+                routingMode = when {
+                    obj.has("routingMode") && !obj.isNull("routingMode") -> obj.getString("routingMode")
+                    obj.has("routing_mode") && !obj.isNull("routing_mode") -> obj.getString("routing_mode")
+                    else -> null
+                },
                 isCustom = obj.optBoolean("isCustom", false),
                 isFromSubscription = obj.optBoolean("isFromSubscription", false),
                 rawConfigJson = if (obj.has("rawConfigJson") && !obj.isNull("rawConfigJson")) obj.getString("rawConfigJson") else null

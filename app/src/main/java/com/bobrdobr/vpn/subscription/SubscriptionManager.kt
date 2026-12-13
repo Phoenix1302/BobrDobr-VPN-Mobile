@@ -54,7 +54,7 @@ class SubscriptionManager private constructor(private val context: Context) {
         private const val KEY_IS_FROZEN = "is_frozen"
         private const val KEY_LAST_SYNC = "last_sync"
 
-        private const val USER_AGENT = "BobrDobr-VPN/1.0.0 (Android)"
+        private const val USER_AGENT = "BobrDobr-VPN/1.0.2 (Android)"
         private const val TIMEOUT_MS = 15000
         private const val MAX_RESPONSE_BYTES = 5 * 1024 * 1024 // 5 MB ceiling to prevent OOM
 

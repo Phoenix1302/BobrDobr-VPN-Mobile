@@ -19,6 +19,8 @@ import com.bobrdobr.vpn.R
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -90,6 +92,7 @@ import com.bobrdobr.vpn.config.QrConfigDecoder
 import com.bobrdobr.vpn.config.ValidationResult
 import com.bobrdobr.vpn.ui.components.DesktopTag
 import com.bobrdobr.vpn.ui.components.ProtocolBadge
+import com.bobrdobr.vpn.ui.components.RoutingModeTag
 import com.bobrdobr.vpn.ui.model.ServerProfile
 import com.bobrdobr.vpn.ui.theme.BackgroundCard
 import com.bobrdobr.vpn.ui.theme.BackgroundCardActive
@@ -447,6 +450,7 @@ private fun EmptyServersState(
  * - [ sub ] and [ split/all ] tags.
  * - Action button [ Подключить ] / [ Отключить ] directly in card.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DesktopServerCard(
     server: ServerProfile,
@@ -602,18 +606,34 @@ private fun DesktopServerCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Row 2: Badges (Protocol, [ sub ])
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            // Row 2: Badges (Protocol, [ sub ], [ split/full ])
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                ProtocolBadge(protocol = server.protocol)
+                ProtocolBadge(
+                    protocol = server.protocol,
+                    modifier = Modifier.align(Alignment.CenterVertically)
+                )
 
                 if (server.isFromSubscription) {
-                    DesktopTag(label = "sub", color = NeonPurple)
+                    DesktopTag(
+                        label = "sub",
+                        color = NeonPurple,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
                 } else if (server.isCustom) {
-                    DesktopTag(label = "custom", color = NeonAmber)
+                    DesktopTag(
+                        label = "custom",
+                        color = NeonAmber,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
                 }
+
+                RoutingModeTag(
+                    routingMode = server.effectiveRoutingMode,
+                    modifier = Modifier.align(Alignment.CenterVertically)
+                )
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -700,6 +720,7 @@ private fun DesktopServerCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ServerDetailsDialog(
     server: ServerProfile,
@@ -754,16 +775,32 @@ private fun ServerDetailsDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(3.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             if (server.isFromSubscription) {
-                                DesktopTag(label = "подписка", color = NeonPurple)
-                                DesktopTag(label = "только чтение", color = TextSecondary)
+                                DesktopTag(
+                                    label = "подписка",
+                                    color = NeonPurple,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
+                                DesktopTag(
+                                    label = "только чтение",
+                                    color = TextSecondary,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
                             } else if (server.isCustom) {
-                                DesktopTag(label = "пользовательский", color = NeonAmber)
+                                DesktopTag(
+                                    label = "пользовательский",
+                                    color = NeonAmber,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
                             }
+                            RoutingModeTag(
+                                routingMode = server.effectiveRoutingMode,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
                         }
                     }
                 }
@@ -811,6 +848,16 @@ private fun ServerDetailsDialog(
                         "1.1.1.1, 1.0.0.1"
                     }
                     ServerInfoRow(label = "DNS серверы", value = dnsText)
+
+                    server.effectiveRoutingMode?.let { mode ->
+                        val modeDesc = if (mode == "full") {
+                            "Full (весь трафик)"
+                        } else {
+                            "Split (раздельное туннелирование)"
+                        }
+                        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(CardBorder.copy(alpha = 0.4f)))
+                        ServerInfoRow(label = "Режим", value = modeDesc)
+                    }
 
                     if (server.protocol == VpnProtocol.OPENCONNECT) {
                         if (!server.username.isNullOrBlank()) {
