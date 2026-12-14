@@ -127,7 +127,8 @@ fun BobrDobrMainApp(
                 )
                 NavigationTab.SERVERS -> ServerListScreen(
                     viewModel = viewModel,
-                    onBack = { viewModel.setNavigationTab(NavigationTab.DASHBOARD) }
+                    onBack = { viewModel.setNavigationTab(NavigationTab.DASHBOARD) },
+                    onNavigateToSubscription = { viewModel.setNavigationTab(NavigationTab.SUBSCRIPTION) }
                 )
                 NavigationTab.SUBSCRIPTION -> SubscriptionScreen(
                     viewModel = viewModel

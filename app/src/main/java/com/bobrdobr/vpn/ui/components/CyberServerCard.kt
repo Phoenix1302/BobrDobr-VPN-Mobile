@@ -154,7 +154,7 @@ fun CyberServerCard(
                             )
                         )
                         Text(
-                            text = "Нажмите, чтобы добавить или выбрать шлюз",
+                            text = "Нажмите, чтобы добавить подписку или выбрать шлюз",
                             style = MaterialTheme.typography.bodySmall.copy(
                                 color = TextSecondary,
                                 fontSize = 11.sp

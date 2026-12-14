@@ -464,6 +464,9 @@ fun DashboardScreen(
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     forceShowSubscriptionToast = true
                     subscriptionToastDismissed = false
+                } else if (!viewModel.isTunnelActive() && (servers.isEmpty() || selectedServer.serverAddress.isBlank())) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onNavigateToServers()
                 } else {
                     viewModel.toggleVpn(context) { intent ->
                         vpnPrepareLauncher.launch(intent)
