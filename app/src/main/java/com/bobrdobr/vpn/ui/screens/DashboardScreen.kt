@@ -64,6 +64,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -144,6 +145,7 @@ fun DashboardScreen(
     val tunnelStats by viewModel.tunnelStats.collectAsStateWithLifecycle()
     val selectedServer by viewModel.selectedServer.collectAsStateWithLifecycle()
     val servers by viewModel.servers.collectAsStateWithLifecycle()
+    val wsBypassEnabled by viewModel.wsBypassEnabled.collectAsStateWithLifecycle()
 
     val subManager = remember { SubscriptionManager.getInstance(context) }
     val subInfo by subManager.subscriptionInfo.collectAsStateWithLifecycle()
@@ -453,6 +455,27 @@ fun DashboardScreen(
         // Dam Status Bar
         DamStatusBar(vpnState = vpnState)
 
+        if (wsBypassEnabled) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(NeonPurple.copy(alpha = 0.14f))
+                    .border(1.dp, NeonPurple.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "ОБХОД БЕЛЫХ СПИСКОВ • OPENCONNECT (TCP)",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = NeonPurple,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                        letterSpacing = 0.5.sp
+                    )
+                )
+            }
+        }
+
         Spacer(modifier = Modifier.height(24.dp))
 
         // Central Beaver Connection Button
@@ -591,6 +614,7 @@ fun DashboardScreen(
             servers = servers,
             selectedServer = selectedServer,
             isConnected = isConnected,
+            wsBypassEnabled = wsBypassEnabled,
             onSelectServer = { server ->
                 viewModel.selectServer(server, context = context)
                 showQuickSwitchDialog = false
@@ -610,6 +634,7 @@ private fun QuickServerSwitchDialog(
     servers: List<ServerProfile>,
     selectedServer: ServerProfile,
     isConnected: Boolean,
+    wsBypassEnabled: Boolean,
     onSelectServer: (ServerProfile) -> Unit,
     onNavigateToFullList: () -> Unit,
     onDismiss: () -> Unit
@@ -661,17 +686,38 @@ private fun QuickServerSwitchDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (wsBypassEnabled) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(NeonPurple.copy(alpha = 0.12f))
+                            .border(0.5.dp, NeonPurple.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "В режиме обхода доступен только OpenConnect",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = NeonPurple,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        )
+                    }
+                }
                 servers.forEach { server ->
                     val isCurrent = server.id == selectedServer.id
-                    val borderColor = if (isCurrent && isConnected) NeonEmerald else if (isCurrent) NeonCyan else CardBorder
+                    val isAllowed = !wsBypassEnabled || server.protocol == VpnProtocol.OPENCONNECT
+                    val borderColor = if (!isAllowed) CardBorder.copy(alpha = 0.4f) else if (isCurrent && isConnected) NeonEmerald else if (isCurrent) NeonCyan else CardBorder
 
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .alpha(if (isAllowed) 1f else 0.4f)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(if (isCurrent) BackgroundCardActive else BackgroundInput)
-                            .border(if (isCurrent) 1.5.dp else 0.5.dp, borderColor, RoundedCornerShape(12.dp))
-                            .clickable { onSelectServer(server) }
+                            .background(if (isCurrent && isAllowed) BackgroundCardActive else BackgroundInput)
+                            .border(if (isCurrent && isAllowed) 1.5.dp else 0.5.dp, borderColor, RoundedCornerShape(12.dp))
+                            .clickable(enabled = isAllowed) { onSelectServer(server) }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween

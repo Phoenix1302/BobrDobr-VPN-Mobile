@@ -43,6 +43,7 @@ type Profile struct {
 	AppVersion  string
 
 	HostWithPort string
+	HttpHost     string
 	Scheme       string
 	AuthPath     string
 
@@ -86,6 +87,7 @@ func ResetProfile() {
 	Prof.GroupAlias = ""
 	Prof.ConfigHash = ""
 	Prof.SNI = ""
+	Prof.HttpHost = ""
 	Prof.Port = 0
 	Prof.LocalIP = ""
 	WebVpnCookie = ""
@@ -110,7 +112,12 @@ func InitAuth(protectFn utils.ProtectSocketFn) error {
 	}
 
 	var err error
-	Conn, err = utils.DialBrowserTLS(ctx, Prof.HostWithPort, serverName, base.Cfg.InsecureSkipVerify, protectFn)
+	dialProtect := protectFn
+	if base.Cfg.WsBypass {
+		// Local loopback connection to embedded WS shim must not be bound to a physical interface.
+		dialProtect = nil
+	}
+	Conn, err = utils.DialBrowserTLS(ctx, Prof.HostWithPort, serverName, base.Cfg.InsecureSkipVerify, dialProtect)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
@@ -175,7 +182,7 @@ func PasswordAuth() error {
 	if WebVpnCookie != "" {
 		session.Sess.SessionToken = WebVpnCookie
 	}
-	base.Debug("SessionToken acquired:", session.Sess.SessionToken)
+	base.Debug("SessionToken acquired: present=", session.Sess.SessionToken != "", "len=", len(session.Sess.SessionToken))
 	return nil
 }
 
@@ -229,14 +236,20 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 	if err != nil {
 		return err
 	}
-	if Prof.SNI != "" {
+	if Prof.HttpHost != "" {
+		req.Host = Prof.HttpHost
+	} else if Prof.SNI != "" {
 		if Prof.Port != 0 && Prof.Port != 443 {
 			req.Host = fmt.Sprintf("%s:%d", Prof.SNI, Prof.Port)
 		} else {
 			req.Host = Prof.SNI
 		}
 	}
-	base.Info("POST", reqUrl, "Host:", req.Host)
+	safeLogUrl := fmt.Sprintf("%s%s%s", Prof.Scheme, Prof.HostWithPort, path)
+	if Prof.SecretKey != "" {
+		safeLogUrl += "?***"
+	}
+	base.Info("POST", safeLogUrl, "Host:", req.Host)
 
 	utils.SetCommonHeader(req)
 	for k, v := range reqHeaders {

@@ -512,15 +512,74 @@ class VpnTunnelService : VpnService(), SocketProtector {
         var effectiveConfig = config
         var effectiveRawJson = config.rawConfigJson
 
-        // Pre-resolve server hostname to IPv4 address BEFORE establish()
-        val resolvedServerIp = resolvePhysicalServerIp(config.serverAddress, network)
-        if (resolvedServerIp == null && config.serverAddress.isNotBlank() && !config.serverAddress.matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+"))) {
-            val errMsg = "Не удалось определить IP-адрес сервера '${config.serverAddress}'. Проверьте интернет-соединение."
-            DebugLogger.e(TAG, errMsg)
-            val errState = VpnState.Error(errMsg, config.protocol, -6, IllegalStateException(errMsg))
-            _vpnState.value = errState
-            updateNotification(errState)
-            throw IllegalStateException(errMsg)
+        // Check if OpenConnect WS bypass mode (Yandex Cloud API Gateway) is enabled
+        var isWsBypass = false
+        var wsBypassUrl = ""
+        if (config.protocol == VpnProtocol.OPENCONNECT && effectiveRawJson.trim().startsWith("{")) {
+            try {
+                val jsonCheck = org.json.JSONObject(effectiveRawJson)
+                isWsBypass = jsonCheck.optBoolean("ws_bypass", false)
+                wsBypassUrl = jsonCheck.optString("ws_url", "")
+            } catch (_: Exception) {}
+        }
+
+        // Pre-resolve server hostname (or APIGW hostname in WS bypass mode) to IPv4 BEFORE establish()
+        var resolvedServerIp: String? = null
+        if (isWsBypass && wsBypassUrl.isNotBlank()) {
+            val apigwHost = try {
+                java.net.URI(wsBypassUrl.trim()).host.orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            if (apigwHost.isBlank()) {
+                val errMsg = "Некорректный адрес Yandex API Gateway (ws_url)."
+                DebugLogger.e(TAG, errMsg)
+                val errState = VpnState.Error(errMsg, config.protocol, -6, IllegalArgumentException(errMsg))
+                _vpnState.value = errState
+                updateNotification(errState)
+                throw IllegalArgumentException(errMsg)
+            }
+            val resolvedApigwIp = resolvePhysicalServerIp(apigwHost, network)
+            if (resolvedApigwIp == null) {
+                val errMsg = "Не удалось определить IP-адрес API Gateway '$apigwHost'. Проверьте интернет-соединение."
+                DebugLogger.e(TAG, errMsg)
+                val errState = VpnState.Error(errMsg, config.protocol, -6, IllegalStateException(errMsg))
+                _vpnState.value = errState
+                updateNotification(errState)
+                throw IllegalStateException(errMsg)
+            }
+            try {
+                val json = org.json.JSONObject(effectiveRawJson)
+                json.put("ws_resolved_ip", resolvedApigwIp)
+                val origHost = json.optString("original_host", "").ifBlank {
+                    json.optString("tls_sni", "").ifBlank {
+                        json.optString("host", config.serverAddress)
+                    }
+                }
+                if (origHost.isNotBlank() && !origHost.matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+"))) {
+                    if (!json.has("tls_sni") || json.optString("tls_sni").isBlank()) {
+                        json.put("tls_sni", origHost)
+                    }
+                    if (!json.has("original_host") || json.optString("original_host").isBlank()) {
+                        json.put("original_host", origHost)
+                    }
+                }
+                json.put("no_dtls", true)
+                effectiveRawJson = json.toString()
+                DebugLogger.i(TAG, "WS bypass mode: pre-resolved API Gateway host '$apigwHost' -> $resolvedApigwIp (skipping direct VPN domain resolve)")
+            } catch (e: Exception) {
+                DebugLogger.w(TAG, "Error injecting ws_resolved_ip into config JSON: ${e.message}")
+            }
+        } else {
+            resolvedServerIp = resolvePhysicalServerIp(config.serverAddress, network)
+            if (resolvedServerIp == null && config.serverAddress.isNotBlank() && !config.serverAddress.matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+"))) {
+                val errMsg = "Не удалось определить IP-адрес сервера '${config.serverAddress}'. Проверьте интернет-соединение."
+                DebugLogger.e(TAG, errMsg)
+                val errState = VpnState.Error(errMsg, config.protocol, -6, IllegalStateException(errMsg))
+                _vpnState.value = errState
+                updateNotification(errState)
+                throw IllegalStateException(errMsg)
+            }
         }
 
         // Rewrite server endpoint domain to resolved physical IP to avoid DNS deadlock after TUN establish

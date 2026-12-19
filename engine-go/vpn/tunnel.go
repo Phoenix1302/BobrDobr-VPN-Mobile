@@ -20,12 +20,17 @@ import (
 )
 
 func initTunnelParams() map[string]string {
+	mtuStr := "1360"
+	if base.Cfg.WsBypass {
+		// Server ocserv-ws runs TCP-only with MTU 1320.
+		mtuStr = "1320"
+	}
 	headers := map[string]string{
 		"X-CSTP-Version":         "1",
 		"X-CSTP-Protocol":        "Copyright (c) 2004 Cisco Systems, Inc.",
 		"X-CSTP-VPNAddress-Type": "IPv4",
-		"X-CSTP-MTU":             "1360",
-		"X-CSTP-Base-MTU":        "1360",
+		"X-CSTP-MTU":             mtuStr,
+		"X-CSTP-Base-MTU":        mtuStr,
 	}
 	sessionToken := session.Sess.SessionToken
 	if sessionToken == "" && auth.WebVpnCookie != "" {
@@ -53,7 +58,9 @@ func createConnectRequest(urlStr string, headers map[string]string) (*http.Reque
 		return nil, fmt.Errorf("failed to create CONNECT request: %w", err)
 	}
 
-	if auth.Prof.SNI != "" {
+	if auth.Prof.HttpHost != "" {
+		req.Host = auth.Prof.HttpHost
+	} else if auth.Prof.SNI != "" {
 		if auth.Prof.Port != 0 && auth.Prof.Port != 443 {
 			req.Host = fmt.Sprintf("%s:%d", auth.Prof.SNI, auth.Prof.Port)
 		} else {
@@ -86,7 +93,11 @@ func dialTunnelTLS(protectFn utils.ProtectSocketFn) (*tls.UConn, *bufio.Reader, 
 	if serverName == "" {
 		serverName = auth.Prof.Host
 	}
-	conn, err := utils.DialBrowserTLS(ctx, auth.Prof.HostWithPort, serverName, base.Cfg.InsecureSkipVerify, protectFn)
+	dialProtect := protectFn
+	if base.Cfg.WsBypass {
+		dialProtect = nil
+	}
+	conn, err := utils.DialBrowserTLS(ctx, auth.Prof.HostWithPort, serverName, base.Cfg.InsecureSkipVerify, dialProtect)
 	if err != nil {
 		return nil, nil, err
 	}

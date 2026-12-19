@@ -24,6 +24,7 @@ type ClientConfig struct {
 	InsecureSkipVerify bool   `json:"skip_verify"`
 	CiscoCompat        bool   `json:"cisco_compat"`
 	NoDTLS             bool   `json:"no_dtls"`
+	WsBypass           bool   `json:"ws_bypass"`
 	AgentName          string `json:"agent_name"`
 	AgentVersion       string `json:"agent_version"`
 }
@@ -36,6 +37,7 @@ func InitCfg() {
 	Cfg.LogLevel = "Debug"
 	Cfg.InsecureSkipVerify = true
 	Cfg.CiscoCompat = true
+	Cfg.WsBypass = false
 	Cfg.AgentName = "AnyConnect"
 	Cfg.AgentVersion = "4.10.07062"
 }

@@ -35,7 +35,12 @@ object TunnelConfigAssembler {
         bypassEnabled: Boolean = false,
         bypassSubnetsRaw: String = "",
         fallbackDnsSelection: String = "Cloudflare",
-        killSwitchEnabled: Boolean = false
+        killSwitchEnabled: Boolean = false,
+        wsBypassEnabled: Boolean = false,
+        wsUrl: String = "",
+        wsAuthSecret: String = "",
+        wsMode: String = "yc-apigw",
+        wsPingIntervalSec: Int = 35
     ): TunnelConfig {
         var baseConfig = profile.toTunnelConfig()
 
@@ -120,10 +125,35 @@ object TunnelConfigAssembler {
             filteredRoutes.distinct()
         }
 
+        var effectiveRawJson = baseConfig.rawConfigJson
+        var effectiveMtu = baseConfig.mtu
+        if (wsBypassEnabled && baseConfig.protocol == VpnProtocol.OPENCONNECT && wsUrl.isNotBlank() && wsAuthSecret.isNotBlank()) {
+            try {
+                val obj = if (effectiveRawJson.trim().startsWith("{")) {
+                    org.json.JSONObject(effectiveRawJson)
+                } else {
+                    org.json.JSONObject()
+                }
+                obj.put("ws_bypass", true)
+                obj.put("ws_url", wsUrl)
+                obj.put("ws_auth_secret", wsAuthSecret)
+                obj.put("ws_mode", wsMode.ifBlank { "yc-apigw" })
+                obj.put("ws_ping_interval_sec", if (wsPingIntervalSec > 0) wsPingIntervalSec else 35)
+                obj.put("no_dtls", true)
+                effectiveRawJson = obj.toString()
+                effectiveMtu = 1320
+                DebugLogger.i(TAG, "WS bypass enabled in TunnelConfig (mode=${wsMode.ifBlank { "yc-apigw" }}, mtu=1320, no_dtls=true)")
+            } catch (e: Exception) {
+                DebugLogger.w(TAG, "Failed to inject WS bypass parameters: ${e.message}")
+            }
+        }
+
         return baseConfig.copy(
+            mtu = effectiveMtu,
             dnsServers = activeDns,
             routes = computedRoutes,
             bypassSubnets = bypassSubnetsList,
+            rawConfigJson = effectiveRawJson,
             killSwitchEnabled = killSwitchEnabled
         )
     }

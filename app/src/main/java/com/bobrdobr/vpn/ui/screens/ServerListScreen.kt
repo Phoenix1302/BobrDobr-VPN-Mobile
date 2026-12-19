@@ -76,6 +76,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -133,6 +134,7 @@ fun ServerListScreen(
     val servers by viewModel.servers.collectAsStateWithLifecycle()
     val selectedServer by viewModel.selectedServer.collectAsStateWithLifecycle()
     val vpnState by viewModel.vpnState.collectAsStateWithLifecycle()
+    val wsBypassEnabled by viewModel.wsBypassEnabled.collectAsStateWithLifecycle()
     val isVpnConnected = vpnState is VpnState.Connected
 
     val vpnPrepareLauncher = rememberLauncherForActivityResult(
@@ -301,6 +303,27 @@ fun ServerListScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
+        if (wsBypassEnabled) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(NeonPurple.copy(alpha = 0.12f))
+                    .border(1.dp, NeonPurple.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "Режим обхода белых списков активен: доступен только протокол OpenConnect.",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = NeonPurple,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 11.5.sp
+                    )
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+
         // Server List or Empty State
         if (servers.isEmpty()) {
             EmptyServersState(
@@ -322,11 +345,13 @@ fun ServerListScreen(
                 items(filteredServers, key = { it.id }) { server ->
                     val isSelected = server.id == selectedServer.id
                     val isCurrentServerActive = isSelected && isVpnConnected
+                    val isAllowed = !wsBypassEnabled || server.protocol == VpnProtocol.OPENCONNECT
 
                     DesktopServerCard(
                         server = server,
                         isSelected = isSelected,
                         isActiveConnected = isCurrentServerActive,
+                        isEnabled = isAllowed,
                         onConnectClick = {
                             viewModel.connectToServer(context, server) { intent ->
                                 vpnPrepareLauncher.launch(intent)
@@ -585,6 +610,7 @@ private fun DesktopServerCard(
     server: ServerProfile,
     isSelected: Boolean,
     isActiveConnected: Boolean,
+    isEnabled: Boolean = true,
     onConnectClick: () -> Unit,
     onDisconnectClick: () -> Unit,
     onSelectClick: () -> Unit,
@@ -612,19 +638,20 @@ private fun DesktopServerCard(
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (isEnabled) 1f else 0.4f)
             .then(
-                if (isActiveConnected) Modifier.neonGlow(color = protocolBaseColor, radius = 8.dp, alpha = 0.25f)
-                else if (isSelected) Modifier.neonGlow(color = protocolBaseColor, radius = 5.dp, alpha = 0.16f)
+                if (isEnabled && isActiveConnected) Modifier.neonGlow(color = protocolBaseColor, radius = 8.dp, alpha = 0.25f)
+                else if (isEnabled && isSelected) Modifier.neonGlow(color = protocolBaseColor, radius = 5.dp, alpha = 0.16f)
                 else Modifier
             )
             .clip(RoundedCornerShape(14.dp))
-            .background(if (isActiveConnected || isSelected) BackgroundCardActive else BackgroundCard)
+            .background(if (isEnabled && (isActiveConnected || isSelected)) BackgroundCardActive else BackgroundCard)
             .border(
-                width = if (isActiveConnected || isSelected) 2.dp else 1.dp,
-                color = cardBorderColor,
+                width = if (isEnabled && (isActiveConnected || isSelected)) 2.dp else 1.dp,
+                color = if (isEnabled) cardBorderColor else CardBorder,
                 shape = RoundedCornerShape(14.dp)
             )
-            .clickable { onSelectClick() }
+            .clickable(enabled = isEnabled) { onSelectClick() }
             .padding(14.dp)
     ) {
         Column {
@@ -790,12 +817,14 @@ private fun DesktopServerCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = when {
+                            !isEnabled -> "Недоступен в режиме обхода"
                             isActiveConnected -> "Подключено"
                             isSelected -> "Выбран"
                             else -> "Отключено"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = when {
+                                !isEnabled -> TextMuted
                                 isActiveConnected -> NeonEmerald
                                 isSelected -> NeonCyan
                                 else -> TextMuted
@@ -828,17 +857,20 @@ private fun DesktopServerCard(
                 } else {
                     Button(
                         onClick = onConnectClick,
+                        enabled = isEnabled,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = NeonEmerald.copy(alpha = 0.15f),
-                            contentColor = NeonEmerald
+                            contentColor = NeonEmerald,
+                            disabledContainerColor = BackgroundCardActive.copy(alpha = 0.5f),
+                            disabledContentColor = TextMuted
                         ),
-                        border = BorderStroke(1.dp, NeonEmerald),
+                        border = BorderStroke(1.dp, if (isEnabled) NeonEmerald else CardBorder),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.height(32.dp),
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                     ) {
                         Text(
-                            text = "Подключить",
+                            text = if (isEnabled) "Подключить" else "Недоступно",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )

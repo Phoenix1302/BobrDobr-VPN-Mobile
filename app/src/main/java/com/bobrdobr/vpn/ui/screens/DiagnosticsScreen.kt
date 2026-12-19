@@ -91,6 +91,7 @@ import com.bobrdobr.vpn.ui.theme.TextSecondary
 import com.bobrdobr.vpn.ui.theme.neonGlow
 import com.bobrdobr.vpn.update.AppUpdateManager
 import com.bobrdobr.vpn.update.UpdateState
+import com.bobrdobr.vpn.ui.viewmodel.MainViewModel
 
 /**
  * DiagnosticsScreen: Cyberpunk developer and diagnostics screen.
@@ -99,6 +100,7 @@ import com.bobrdobr.vpn.update.UpdateState
  */
 @Composable
 fun DiagnosticsScreen(
+    viewModel: MainViewModel,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -106,6 +108,7 @@ fun DiagnosticsScreen(
     val clipboardManager = LocalClipboardManager.current
     val isDebugMode by DebugLogger.isDebugModeEnabled.collectAsStateWithLifecycle()
     val logs by DebugLogger.logsFlow.collectAsStateWithLifecycle()
+    val wsBypassEnabled by viewModel.wsBypassEnabled.collectAsStateWithLifecycle()
 
     val updateManager = remember { AppUpdateManager.getInstance(context) }
     val includePrereleases by updateManager.includePrereleases.collectAsStateWithLifecycle()
@@ -693,13 +696,77 @@ fun DiagnosticsScreen(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Text(
-                    text = "Скоро тут появятся новые функции: WireGuard Over TCP, Custom MTU, Multi-Hop обход DPI и аппаратное ускорение криптографии.",
+                    text = "Тестирование новых сетевых транспортов и режимов обхода блокировок перед выпуском в стабильную ветку.",
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = TextSecondary,
                         fontSize = 12.sp,
                         lineHeight = 17.sp
                     )
                 )
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(color = CardBorder.copy(alpha = 0.6f), thickness = 1.dp)
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Обход белых списков (Yandex API GW)",
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.Bold,
+                                color = if (wsBypassEnabled) TextPrimary else TextSecondary,
+                                fontSize = 13.5.sp
+                            )
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = "WebSocket-шим (TCP-only, без DTLS) для OpenConnect. При включении доступен только OpenConnect.",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = if (wsBypassEnabled) NeonPurple else TextMuted,
+                                fontSize = 11.5.sp,
+                                lineHeight = 15.sp
+                            )
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Switch(
+                        checked = wsBypassEnabled,
+                        onCheckedChange = { viewModel.toggleWsBypass(it, context) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = BackgroundMain,
+                            checkedTrackColor = NeonPurple,
+                            uncheckedThumbColor = TextMuted,
+                            uncheckedTrackColor = BackgroundCardActive
+                        )
+                    )
+                }
+
+                if (wsBypassEnabled) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(NeonPurple.copy(alpha = 0.1f))
+                            .border(0.5.dp, NeonPurple.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "Режим yc-apigw активен • TCP-only (MTU 1320) • Keepalive 35 с • Секрет защищён",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = NeonPurple,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        )
+                    }
+                }
             }
         }
 

@@ -29,7 +29,6 @@ var (
 
 func InitLog() {
 	baseLevel = logLevel2Int(Cfg.LogLevel)
-	loggingEnabled.Store(true)
 }
 
 func SetLoggingEnabled(enabled bool) {

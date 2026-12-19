@@ -47,6 +47,7 @@ import (
 	"openconnect-worker/session"
 	"openconnect-worker/tun"
 	"openconnect-worker/vpn"
+	"openconnect-worker/wsshim"
 )
 
 const (
@@ -64,6 +65,7 @@ var (
 	connectCancel       context.CancelFunc
 	activeTunFile       *os.File
 	activeCSess         *session.ConnSession
+	activeWsShim        *wsshim.Shim
 	globalProtectCb     C.protect_callback_fn
 	globalStatusCb      C.status_callback_fn
 	globalTunConfigCb   C.tun_config_callback_fn
@@ -140,6 +142,13 @@ type ParsedConfig struct {
 	InsecureSkipVerify *bool             `json:"insecureSkipVerify"`
 	NoDtls             *bool             `json:"no_dtls"`
 	NoDTLS             *bool             `json:"noDtls"`
+	WsBypass           *bool             `json:"ws_bypass"`
+	WsURL              string            `json:"ws_url"`
+	WsAuthSecret       string            `json:"ws_auth_secret"`
+	AuthSecret         string            `json:"auth_secret"`
+	WsMode             string            `json:"ws_mode"`
+	WsPingIntervalSec  int               `json:"ws_ping_interval_sec"`
+	WsResolvedIP       string            `json:"ws_resolved_ip"`
 	MTU                int               `json:"mtu"`
 	RawConfigJson      string            `json:"rawConfigJson"`
 }
@@ -273,6 +282,27 @@ func mergeConfigs(primary *ParsedConfig, secondary *ParsedConfig) {
 	}
 	if primary.NoDTLS == nil {
 		primary.NoDTLS = secondary.NoDTLS
+	}
+	if primary.WsBypass == nil {
+		primary.WsBypass = secondary.WsBypass
+	}
+	if secondary.WsURL != "" && primary.WsURL == "" {
+		primary.WsURL = secondary.WsURL
+	}
+	if secondary.WsAuthSecret != "" && primary.WsAuthSecret == "" {
+		primary.WsAuthSecret = secondary.WsAuthSecret
+	}
+	if secondary.AuthSecret != "" && primary.AuthSecret == "" {
+		primary.AuthSecret = secondary.AuthSecret
+	}
+	if secondary.WsMode != "" && primary.WsMode == "" {
+		primary.WsMode = secondary.WsMode
+	}
+	if secondary.WsPingIntervalSec != 0 && primary.WsPingIntervalSec == 0 {
+		primary.WsPingIntervalSec = secondary.WsPingIntervalSec
+	}
+	if secondary.WsResolvedIP != "" && primary.WsResolvedIP == "" {
+		primary.WsResolvedIP = secondary.WsResolvedIP
 	}
 	if secondary.MTU != 0 && primary.MTU == 0 {
 		primary.MTU = secondary.MTU
@@ -476,9 +506,14 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 
 	failConnect := func(errCode C.int) C.int {
 		tunnelMu.Lock()
+		shim := activeWsShim
+		activeWsShim = nil
 		engineState = engineStateDisconnected
 		connectCancel = nil
 		tunnelMu.Unlock()
+		if shim != nil {
+			_ = shim.Close()
+		}
 		return errCode
 	}
 
@@ -547,10 +582,17 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 		noDtls = *parsed.NoDTLS
 	}
 
+	wsBypass := parsed.WsBypass != nil && *parsed.WsBypass
+	if wsBypass {
+		// Server ocserv-ws runs strictly TCP-only without DTLS.
+		noDtls = true
+	}
+
 	base.InitCfg()
 	base.InitLog()
 	base.Cfg.InsecureSkipVerify = insecure
 	base.Cfg.NoDTLS = noDtls
+	base.Cfg.WsBypass = wsBypass
 
 	auth.ResetProfile()
 	auth.Prof.Host = parsedHost
@@ -567,6 +609,69 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 	auth.Prof.Password = password
 	auth.Prof.Group = group
 	auth.Prof.SecretKey = strings.TrimLeft(secretKey, "/?")
+
+	if wsBypass {
+		wsSecret := parsed.WsAuthSecret
+		if wsSecret == "" {
+			wsSecret = parsed.AuthSecret
+		}
+		wsMode := parsed.WsMode
+		if wsMode == "" {
+			wsMode = wsshim.ModeYcApigw
+		}
+		pingSec := parsed.WsPingIntervalSec
+		if pingSec <= 0 {
+			pingSec = int(wsshim.DefaultPingInterval.Seconds())
+		}
+
+		// Preserve original VPN domain for both TLS SNI (Let's Encrypt check) and HTTP Host header.
+		origDomain := sni
+		if origDomain == "" {
+			origDomain = parsedHost
+		}
+		auth.Prof.SNI = origDomain
+		if parsedPort != 0 && parsedPort != 443 {
+			auth.Prof.HttpHost = fmt.Sprintf("%s:%d", origDomain, parsedPort)
+		} else {
+			auth.Prof.HttpHost = origDomain
+		}
+
+		shim, err := wsshim.Start(ctx, wsshim.Config{
+			WSURL:        parsed.WsURL,
+			AuthSecret:   wsSecret,
+			Mode:         wsMode,
+			PingInterval: time.Duration(pingSec) * time.Second,
+			ResolvedIP:   parsed.WsResolvedIP,
+			ProtectFn:    protectSocket,
+			LogFn: func(level, msg string) {
+				switch level {
+				case "ERROR":
+					base.Error(msg)
+				case "WARN":
+					base.Warn(msg)
+				case "DEBUG":
+					base.Debug(msg)
+				default:
+					base.Info(msg)
+				}
+			},
+		})
+		if err != nil {
+			base.Error("Failed to start WS bypass shim:", err)
+			reportStatus(C.STATUS_ERROR, fmt.Sprintf("WS bypass init failed: %v", err))
+			return failConnect(C.ENGINE_ERR_INVALID_CONFIG)
+		}
+
+		tunnelMu.Lock()
+		activeWsShim = shim
+		tunnelMu.Unlock()
+
+		// Direct OpenConnect to the local loopback shim socket.
+		auth.Prof.Host = "127.0.0.1"
+		auth.Prof.Port = shim.Port()
+		auth.Prof.HostWithPort = shim.Addr()
+		base.Info("WS bypass mode enabled: OpenConnect ->", auth.Prof.HostWithPort, "(SNI/Host:", auth.Prof.HttpHost, ")")
+	}
 
 	if ctx.Err() != nil {
 		return failConnect(C.ENGINE_ERR_GENERIC)
@@ -744,6 +849,11 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 				_ = auth.Conn.Close()
 				auth.Conn = nil
 			}
+			shim := activeWsShim
+			activeWsShim = nil
+			if shim != nil {
+				go func(s *wsshim.Shim) { _ = s.Close() }(shim)
+			}
 			base.Info("AnyConnect server closed connection")
 			reportStatus(C.STATUS_DISCONNECTED, "Server closed connection")
 		}
@@ -772,6 +882,10 @@ func stop_tunnel() C.int {
 			connectCancel()
 			connectCancel = nil
 		}
+		if activeWsShim != nil {
+			_ = activeWsShim.Close()
+			activeWsShim = nil
+		}
 		engineState = engineStateDisconnected
 		reportStatus(C.STATUS_DISCONNECTED, "Connection cancelled")
 		return C.ENGINE_SUCCESS
@@ -799,6 +913,11 @@ func stop_tunnel() C.int {
 	if activeTunFile != nil {
 		_ = activeTunFile.Close()
 		activeTunFile = nil
+	}
+
+	if activeWsShim != nil {
+		_ = activeWsShim.Close()
+		activeWsShim = nil
 	}
 
 	isRunning = false

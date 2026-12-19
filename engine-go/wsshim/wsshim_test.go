@@ -1,0 +1,403 @@
+package wsshim
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const testSecret = "super_secret_test_key_123456"
+
+func TestGenerateTokenAndRedactURL(t *testing.T) {
+	sid, err := GenerateSID()
+	if err != nil {
+		t.Fatalf("GenerateSID failed: %v", err)
+	}
+	if len(sid) != 24 {
+		t.Fatalf("expected 24-char hex SID, got %d (%q)", len(sid), sid)
+	}
+
+	now := time.Unix(1700000000, 0)
+	tok, err := GenerateToken(testSecret, sid, now)
+	if err != nil {
+		t.Fatalf("GenerateToken failed: %v", err)
+	}
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 token parts, got %d", len(parts))
+	}
+	if parts[0] != "1700000000" {
+		t.Fatalf("unexpected ts: %s", parts[0])
+	}
+	if len(parts[1]) < 8 {
+		t.Fatalf("nonce too short: %s", parts[1])
+	}
+
+	mac := hmac.New(sha256.New, []byte(testSecret))
+	mac.Write([]byte(sid + "|" + parts[0] + "|" + parts[1]))
+	expectedSig := hex.EncodeToString(mac.Sum(nil))
+	if parts[2] != expectedSig {
+		t.Fatalf("hmac mismatch: got %s want %s", parts[2], expectedSig)
+	}
+
+	u, err := NormalizeWSURL("wss://example.apigw.yandexcloud.net")
+	if err != nil {
+		t.Fatalf("NormalizeWSURL failed: %v", err)
+	}
+	if u.Path != "/ws" {
+		t.Fatalf("expected default /ws path, got %q", u.Path)
+	}
+	full := BuildConnectURL(u, sid, tok, true, 42)
+	if !strings.Contains(full, "ack=42") || !strings.Contains(full, "sid="+sid) {
+		t.Fatalf("unexpected connect URL: %s", full)
+	}
+	redacted := RedactURL(u)
+	if strings.Contains(redacted, tok) || strings.Contains(redacted, "sid=") {
+		t.Fatalf("redacted URL leaked query: %s", redacted)
+	}
+}
+
+func serverUpgrade(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.ReadWriter, error) {
+	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("hijack unsupported")
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	accept := computeAcceptKey(key)
+	resp := fmt.Sprintf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+	if _, err := rw.WriteString(resp); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	if err := rw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	return conn, rw, nil
+}
+
+func serverReadMaskedFrame(r io.Reader) (byte, []byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	opcode := hdr[0] & 0x0F
+	masked := (hdr[1] & 0x80) != 0
+	if !masked {
+		return 0, nil, fmt.Errorf("expected masked client frame")
+	}
+	l := uint64(hdr[1] & 0x7F)
+	switch l {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(r, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		l = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(r, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		l = binary.BigEndian.Uint64(ext[:])
+	}
+	var mask [4]byte
+	if _, err := io.ReadFull(r, mask[:]); err != nil {
+		return 0, nil, err
+	}
+	payload := make([]byte, l)
+	if l > 0 {
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return 0, nil, err
+		}
+		for i := range payload {
+			payload[i] ^= mask[i&3]
+		}
+	}
+	return opcode, payload, nil
+}
+
+func serverWriteFrame(w io.Writer, fin bool, opcode byte, payload []byte) error {
+	b0 := opcode & 0x0F
+	if fin {
+		b0 |= 0x80
+	}
+	n := len(payload)
+	var hdr []byte
+	switch {
+	case n <= 125:
+		hdr = []byte{b0, byte(n)}
+	case n <= 65535:
+		hdr = make([]byte, 4)
+		hdr[0] = b0
+		hdr[1] = 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+	default:
+		hdr = make([]byte, 10)
+		hdr[0] = b0
+		hdr[1] = 127
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
+	}
+	if _, err := w.Write(hdr); err != nil {
+		return err
+	}
+	if n > 0 {
+		_, err := w.Write(payload)
+		return err
+	}
+	return nil
+}
+
+func verifyHMACToken(secret, sid, token string) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || len(parts[1]) < 8 {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(sid + "|" + parts[0] + "|" + parts[1]))
+	return hmac.Equal([]byte(hex.EncodeToString(mac.Sum(nil))), []byte(parts[2]))
+}
+
+func TestShimFragmentationChunkingPingRotateAndSecretHygiene(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		connectCount   atomic.Int32
+		seenSIDs       []string
+		seenAcks       []string
+		maxChunkLen    atomic.Int64
+		gotAppPing     atomic.Bool
+		gotCtrlPong    atomic.Bool
+		gotLogs        []string
+		largeServerMsg = bytes.Repeat([]byte("S"), 5191) // matches live ServerHello+Cert > 4KB test
+		rotateSent     atomic.Bool
+	)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sid := r.URL.Query().Get("sid")
+		tok := r.URL.Query().Get("token")
+		ack := r.URL.Query().Get("ack")
+		if !verifyHMACToken(testSecret, sid, tok) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+
+		cNum := connectCount.Add(1)
+		mu.Lock()
+		seenSIDs = append(seenSIDs, sid)
+		seenAcks = append(seenAcks, ack)
+		mu.Unlock()
+
+		conn, rw, err := serverUpgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		var wmu sync.Mutex
+		write := func(fin bool, op byte, data []byte) error {
+			wmu.Lock()
+			defer wmu.Unlock()
+			err := serverWriteFrame(rw, fin, op, data)
+			if err == nil {
+				err = rw.Flush()
+			}
+			return err
+		}
+
+		if cNum == 1 {
+			// Send fragmented >4KB envelope interleaved with RFC 6455 PING control frame.
+			env := Envelope{
+				Type: "data",
+				SID:  sid,
+				Seq:  0,
+				Ack:  0,
+				Data: base64.StdEncoding.EncodeToString(largeServerMsg),
+			}
+			rawJSON, _ := json.Marshal(env)
+			split := 4092
+			_ = write(false, opText, rawJSON[:split])
+			_ = write(true, opPing, []byte("yc-ping"))
+			_ = write(true, opContinuation, rawJSON[split:])
+		}
+
+		for {
+			op, payload, err := serverReadMaskedFrame(rw)
+			if err != nil {
+				return
+			}
+			switch op {
+			case opPong:
+				if string(payload) == "yc-ping" {
+					gotCtrlPong.Store(true)
+				}
+			case opText:
+				var env Envelope
+				if err := json.Unmarshal(payload, &env); err != nil {
+					continue
+				}
+				switch env.Type {
+				case "ping":
+					gotAppPing.Store(true)
+					resp, _ := json.Marshal(Envelope{Type: "pong", SID: sid, Seq: env.Seq, Ack: env.Ack})
+					_ = write(true, opText, resp)
+				case "data":
+					raw, err := base64.StdEncoding.DecodeString(env.Data)
+					if err != nil {
+						continue
+					}
+					for {
+						cur := maxChunkLen.Load()
+						if int64(len(raw)) <= cur || maxChunkLen.CompareAndSwap(cur, int64(len(raw))) {
+							break
+						}
+					}
+					// Trigger soft rotation once after receiving first outbound data on connection #1.
+					if cNum == 1 && rotateSent.CompareAndSwap(false, true) {
+						rot, _ := json.Marshal(Envelope{Type: "rotate", SID: sid, Seq: env.Seq, Ack: env.Ack, Code: 1000})
+						_ = write(true, opText, rot)
+					}
+					// Echo payload back on connection #2 to prove traffic continues after rotation.
+					if cNum >= 2 {
+						echo, _ := json.Marshal(Envelope{
+							Type: "data",
+							SID:  sid,
+							Seq:  uint64(len(largeServerMsg)),
+							Ack:  env.Seq + uint64(len(raw)),
+							Data: env.Data,
+						})
+						_ = write(true, opText, echo)
+					}
+				}
+			case opClose:
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	shim, err := Start(ctx, Config{
+		WSURL:          wsURL,
+		AuthSecret:     testSecret,
+		Mode:           ModeYcApigw,
+		PingInterval:   150 * time.Millisecond,
+		ReconnectGrace: 5 * time.Second,
+		TLSConfig:      &tls.Config{InsecureSkipVerify: true},
+		LogFn: func(level, msg string) {
+			mu.Lock()
+			gotLogs = append(gotLogs, msg)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("shim Start failed: %v", err)
+	}
+	defer shim.Close()
+
+	localConn, err := net.Dial("tcp", shim.Addr())
+	if err != nil {
+		t.Fatalf("local TCP dial failed: %v", err)
+	}
+	defer localConn.Close()
+
+	// 1. Read reassembled 5191-byte message sent over fragmented frames.
+	_ = localConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	recv := make([]byte, len(largeServerMsg))
+	if _, err := io.ReadFull(localConn, recv); err != nil {
+		t.Fatalf("failed reading reassembled payload: %v", err)
+	}
+	if !bytes.Equal(recv, largeServerMsg) {
+		t.Fatalf("reassembled payload mismatch")
+	}
+
+	// 2. Write 60,000 bytes (must be chunked strictly <= 24,576 bytes each).
+	outbound := bytes.Repeat([]byte("C"), 60000)
+	if _, err := localConn.Write(outbound); err != nil {
+		t.Fatalf("failed writing outbound bytes: %v", err)
+	}
+
+	// Wait until rotation + ping/pong happen.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if connectCount.Load() >= 2 && gotAppPing.Load() && gotCtrlPong.Load() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if maxChunkLen.Load() <= 0 || maxChunkLen.Load() > MaxRawChunkSize {
+		t.Fatalf("invalid outbound chunk size: %d (max allowed %d)", maxChunkLen.Load(), MaxRawChunkSize)
+	}
+	if !gotCtrlPong.Load() {
+		t.Fatalf("expected RFC 6455 PONG reply to interleaved PING")
+	}
+	if !gotAppPing.Load() {
+		t.Fatalf("expected application JSON ping keepalive")
+	}
+	if connectCount.Load() < 2 {
+		t.Fatalf("expected soft rotation to open connection #2, got %d", connectCount.Load())
+	}
+
+	mu.Lock()
+	if seenSIDs[0] != seenSIDs[1] {
+		t.Fatalf("expected identical SID after rotation: %q vs %q", seenSIDs[0], seenSIDs[1])
+	}
+	if seenAcks[1] == "" {
+		t.Fatalf("expected ack query parameter on rotated connection")
+	}
+	for _, line := range gotLogs {
+		if strings.Contains(line, testSecret) || strings.Contains(line, "token=") {
+			t.Fatalf("secret leaked in log line: %s", line)
+		}
+	}
+	mu.Unlock()
+}
+
+func TestHandshake403Rejected(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	u, _ := NormalizeWSURL("wss" + strings.TrimPrefix(srv.URL, "https") + "/ws")
+	sid, _ := GenerateSID()
+	tok, _ := GenerateToken(testSecret, sid, time.Now())
+	_, err := dialWS(context.Background(), DialOptions{
+		TargetURL: u,
+		RawURL:    BuildConnectURL(u, sid, tok, false, 0),
+		TLSConfig: &tls.Config{InsecureSkipVerify: true},
+	})
+	if err == nil {
+		t.Fatalf("expected 403 error, got nil")
+	}
+	if !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 in error, got: %v", err)
+	}
+	if strings.Contains(err.Error(), tok) || strings.Contains(err.Error(), testSecret) {
+		t.Fatalf("token/secret leaked in error: %v", err)
+	}
+}

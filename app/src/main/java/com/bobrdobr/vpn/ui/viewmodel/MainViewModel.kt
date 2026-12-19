@@ -41,7 +41,14 @@ class MainViewModel : ViewModel() {
         const val KEY_KILL_SWITCH = "key_kill_switch_enabled"
         const val KEY_AUTO_CONNECT = "key_auto_connect_enabled"
         const val KEY_SELECTED_DNS = "key_selected_dns"
+        const val KEY_WS_BYPASS_ENABLED = "key_ws_bypass_enabled"
         const val DEFAULT_BYPASS_SUBNETS = ""
+
+        // Temporary pre-release test defaults for Yandex Cloud API Gateway WS bypass (1.1.0-pre)
+        const val DEFAULT_WS_BYPASS_URL = "wss://d5ddeik4efb8f7uerc03.pzzsjmlr.apigw.yandexcloud.net/ws"
+        const val DEFAULT_WS_BYPASS_AUTH_SECRET = "e036509dd8284434bfe1d754794056cb849b2fe0be60021ffdf0bb50ed009e64"
+        const val DEFAULT_WS_BYPASS_MODE = "yc-apigw"
+        const val DEFAULT_WS_BYPASS_PING_SEC = 35
 
         val EMPTY_SERVER = ServerProfile(
             id = "none",
@@ -91,6 +98,10 @@ class MainViewModel : ViewModel() {
     private val _selectedDns = MutableStateFlow("DNS из конфигурации туннеля (по умолчанию)")
     val selectedDns: StateFlow<String> = _selectedDns.asStateFlow()
 
+    // Experimental whitelist bypass mode (Yandex Cloud API Gateway WS shim + OpenConnect TCP-only)
+    private val _wsBypassEnabled = MutableStateFlow(false)
+    val wsBypassEnabled: StateFlow<Boolean> = _wsBypassEnabled.asStateFlow()
+
     // Subscription status
     private val _isSubscribing = MutableStateFlow(false)
     val isSubscribing: StateFlow<Boolean> = _isSubscribing.asStateFlow()
@@ -116,6 +127,7 @@ class MainViewModel : ViewModel() {
             _killSwitchEnabled.value = p.getBoolean(KEY_KILL_SWITCH, false)
             _autoConnectEnabled.value = p.getBoolean(KEY_AUTO_CONNECT, false)
             _selectedDns.value = p.getString(KEY_SELECTED_DNS, "DNS из конфигурации туннеля (по умолчанию)") ?: "DNS из конфигурации туннеля (по умолчанию)"
+            _wsBypassEnabled.value = p.getBoolean(KEY_WS_BYPASS_ENABLED, false)
         }
         if (isRepoInitialized) return
         isRepoInitialized = true
@@ -127,12 +139,20 @@ class MainViewModel : ViewModel() {
                     val savedServerId = prefs?.getString(KEY_SELECTED_SERVER_ID, null)
                     val currentId = _selectedServer.value.id
 
-                    val targetServer = if (currentId != "none" && list.any { it.id == currentId }) {
-                        list.first { it.id == currentId }
-                    } else if (!savedServerId.isNullOrBlank() && list.any { it.id == savedServerId }) {
-                        list.first { it.id == savedServerId }
+                    val eligibleList = if (_wsBypassEnabled.value) {
+                        list.filter { it.protocol == VpnProtocol.OPENCONNECT }
                     } else {
-                        list.first()
+                        list
+                    }
+
+                    val targetServer = if (eligibleList.isEmpty()) {
+                        EMPTY_SERVER
+                    } else if (currentId != "none" && eligibleList.any { it.id == currentId }) {
+                        eligibleList.first { it.id == currentId }
+                    } else if (!savedServerId.isNullOrBlank() && eligibleList.any { it.id == savedServerId }) {
+                        eligibleList.first { it.id == savedServerId }
+                    } else {
+                        eligibleList.first()
                     }
                     _selectedServer.value = targetServer
                 } else {
@@ -154,6 +174,12 @@ class MainViewModel : ViewModel() {
     }
 
     fun selectServer(server: ServerProfile, context: Context? = null) {
+        if (_wsBypassEnabled.value && server.protocol != VpnProtocol.OPENCONNECT) {
+            context?.let {
+                Toast.makeText(it, "В режиме обхода доступен только протокол OpenConnect", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val prevServer = _selectedServer.value
         _selectedServer.value = server
         prefs?.edit()?.putString(KEY_SELECTED_SERVER_ID, server.id)?.apply()
@@ -164,6 +190,10 @@ class MainViewModel : ViewModel() {
     }
 
     fun connectToServer(context: Context, server: ServerProfile, launchVpnPrepare: ((Intent) -> Unit)? = null) {
+        if (_wsBypassEnabled.value && server.protocol != VpnProtocol.OPENCONNECT) {
+            Toast.makeText(context, "В режиме обхода доступен только протокол OpenConnect", Toast.LENGTH_SHORT).show()
+            return
+        }
         _selectedServer.value = server
         prefs?.edit()?.putString(KEY_SELECTED_SERVER_ID, server.id)?.apply()
         val prepareIntent = VpnService.prepare(context)
@@ -171,6 +201,35 @@ class MainViewModel : ViewModel() {
             launchVpnPrepare(prepareIntent)
         } else {
             connectDirectly(context)
+        }
+    }
+
+    fun toggleWsBypass(enabled: Boolean, context: Context) {
+        _wsBypassEnabled.value = enabled
+        prefs?.edit()?.putBoolean(KEY_WS_BYPASS_ENABLED, enabled)?.apply()
+
+        if (enabled) {
+            val openConnectServers = _servers.value.filter { it.protocol == VpnProtocol.OPENCONNECT }
+            val current = _selectedServer.value
+            if (current == EMPTY_SERVER || current.protocol != VpnProtocol.OPENCONNECT) {
+                val target = openConnectServers.firstOrNull() ?: EMPTY_SERVER
+                _selectedServer.value = target
+                if (target != EMPTY_SERVER) {
+                    prefs?.edit()?.putString(KEY_SELECTED_SERVER_ID, target.id)?.apply()
+                }
+            }
+            if (isTunnelActive()) {
+                if (_selectedServer.value != EMPTY_SERVER && _selectedServer.value.protocol == VpnProtocol.OPENCONNECT) {
+                    connectDirectly(context)
+                } else {
+                    VpnTunnelService.stop(context)
+                }
+            }
+        } else {
+            if (_selectedServer.value == EMPTY_SERVER && _servers.value.isNotEmpty()) {
+                _selectedServer.value = _servers.value.first()
+            }
+            restartTunnelIfActive(context)
         }
     }
 
@@ -280,6 +339,11 @@ class MainViewModel : ViewModel() {
             return
         }
 
+        if (_wsBypassEnabled.value && _selectedServer.value.protocol != VpnProtocol.OPENCONNECT) {
+            Toast.makeText(context, "В режиме обхода доступен только протокол OpenConnect", Toast.LENGTH_SHORT).show()
+            return
+        }
+
         // Check subscription status if selected server is from subscription
         if (_selectedServer.value.isFromSubscription) {
             val subManager = SubscriptionManager.getInstance(context)
@@ -296,7 +360,12 @@ class MainViewModel : ViewModel() {
             bypassEnabled = _bypassEnabled.value,
             bypassSubnetsRaw = _bypassSubnets.value,
             fallbackDnsSelection = _selectedDns.value,
-            killSwitchEnabled = _killSwitchEnabled.value
+            killSwitchEnabled = _killSwitchEnabled.value,
+            wsBypassEnabled = _wsBypassEnabled.value,
+            wsUrl = DEFAULT_WS_BYPASS_URL,
+            wsAuthSecret = DEFAULT_WS_BYPASS_AUTH_SECRET,
+            wsMode = DEFAULT_WS_BYPASS_MODE,
+            wsPingIntervalSec = DEFAULT_WS_BYPASS_PING_SEC
         )
 
         VpnTunnelService.start(context, config)

@@ -160,8 +160,13 @@ func PayloadOutTLSToServer(conn net.Conn, cSess *session.ConnSession) {
 			}
 		}
 
+		writeTimeout := 5 * time.Second
+		if base.Cfg.WsBypass {
+			// Allow brief WS rotation/reconnect buffering without aborting CSTP writes.
+			writeTimeout = 15 * time.Second
+		}
 		cSess.WriteMu.Lock()
-		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		bytesSent, err := conn.Write(writeBuf)
 		cSess.WriteMu.Unlock()
 		PutPayloadBuffer(pl)

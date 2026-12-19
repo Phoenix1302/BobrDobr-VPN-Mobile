@@ -82,20 +82,20 @@ object DebugLogger {
     private val _logsFlow = MutableStateFlow<List<LogEntry>>(emptyList())
     val logsFlow: StateFlow<List<LogEntry>> = _logsFlow.asStateFlow()
 
-    private val _isDebugModeEnabled = MutableStateFlow(false)
+    private val _isDebugModeEnabled = MutableStateFlow(true)
     val isDebugModeEnabled: StateFlow<Boolean> = _isDebugModeEnabled.asStateFlow()
 
     private var appContext: Context? = null
 
     /**
      * Initializes logger preferences from persistent storage.
-     * Defaults to disabled (false) for production release.
+     * Defaults to enabled (true) for pre-release diagnostics.
      */
     fun init(context: Context) {
         appContext = context.applicationContext
         try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val enabled = prefs.getBoolean(KEY_DEBUG_ENABLED, false)
+            val enabled = prefs.getBoolean(KEY_DEBUG_ENABLED, true)
             _isDebugModeEnabled.value = enabled
         } catch (_: Exception) {}
         syncNativeLogging()

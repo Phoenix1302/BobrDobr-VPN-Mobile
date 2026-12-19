@@ -141,6 +141,7 @@ fun BobrDobrMainApp(
                     onBack = { viewModel.setNavigationTab(NavigationTab.SETTINGS) }
                 )
                 NavigationTab.DIAGNOSTICS -> DiagnosticsScreen(
+                    viewModel = viewModel,
                     onBack = { viewModel.setNavigationTab(NavigationTab.SETTINGS) }
                 )
             }
