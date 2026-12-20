@@ -313,7 +313,7 @@ fun ServerListScreen(
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
                 Text(
-                    text = "Режим обхода белых списков активен: доступен только протокол OpenConnect.",
+                    text = "Режим обхода активен: доступен только протокол OpenConnect.",
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = NeonPurple,
                         fontWeight = FontWeight.Medium,

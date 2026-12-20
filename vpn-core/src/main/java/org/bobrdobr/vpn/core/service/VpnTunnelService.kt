@@ -532,7 +532,7 @@ class VpnTunnelService : VpnService(), SocketProtector {
                 ""
             }
             if (apigwHost.isBlank()) {
-                val errMsg = "Некорректный адрес Yandex API Gateway (ws_url)."
+                val errMsg = "Некорректный адрес резервного шлюза."
                 DebugLogger.e(TAG, errMsg)
                 val errState = VpnState.Error(errMsg, config.protocol, -6, IllegalArgumentException(errMsg))
                 _vpnState.value = errState
@@ -541,7 +541,7 @@ class VpnTunnelService : VpnService(), SocketProtector {
             }
             val resolvedApigwIp = resolvePhysicalServerIp(apigwHost, network)
             if (resolvedApigwIp == null) {
-                val errMsg = "Не удалось определить IP-адрес API Gateway '$apigwHost'. Проверьте интернет-соединение."
+                val errMsg = "Не удалось определить адрес резервного шлюза. Проверьте интернет-соединение."
                 DebugLogger.e(TAG, errMsg)
                 val errState = VpnState.Error(errMsg, config.protocol, -6, IllegalStateException(errMsg))
                 _vpnState.value = errState

@@ -37,10 +37,10 @@ const (
 	// DefaultMinWriteGap enforces >= 8 ms spacing between consecutive WS frames in yc-apigw mode.
 	DefaultMinWriteGap = 8 * time.Millisecond
 
-	// Bounded RX reorder buffer limits (mirrors server ocserv-ws-bridge bounds).
-	DefaultMaxRxReorderChunks = 32
-	DefaultMaxRxReorderBytes  = 128 * 1024
-	DefaultMaxRxLookahead     = 128 * 1024
+	// Bounded RX reorder buffer limits (sized generously for YC API GW download bursts).
+	DefaultMaxRxReorderChunks = 128
+	DefaultMaxRxReorderBytes  = 512 * 1024
+	DefaultMaxRxLookahead     = 512 * 1024
 )
 
 // Envelope represents the JSON message format used in yc-apigw mode.

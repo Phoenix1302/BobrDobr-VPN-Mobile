@@ -76,6 +76,8 @@ import org.bobrdobr.vpn.core.logger.DebugLogger
 import org.bobrdobr.vpn.core.logger.DiagnosticDumpManager
 import org.bobrdobr.vpn.core.logger.LogEntry
 import org.bobrdobr.vpn.core.logger.LogLevel
+import com.bobrdobr.vpn.network.BypassMode
+import com.bobrdobr.vpn.network.NetworkEnvState
 import com.bobrdobr.vpn.ui.theme.BackgroundCard
 import com.bobrdobr.vpn.ui.theme.BackgroundCardActive
 import com.bobrdobr.vpn.ui.theme.BackgroundMain
@@ -109,6 +111,12 @@ fun DiagnosticsScreen(
     val isDebugMode by DebugLogger.isDebugModeEnabled.collectAsStateWithLifecycle()
     val logs by DebugLogger.logsFlow.collectAsStateWithLifecycle()
     val wsBypassEnabled by viewModel.wsBypassEnabled.collectAsStateWithLifecycle()
+    val bypassMode by viewModel.bypassMode.collectAsStateWithLifecycle()
+    val networkEnvState by viewModel.networkEnvState.collectAsStateWithLifecycle()
+    val vpnState by viewModel.vpnState.collectAsStateWithLifecycle()
+    val isTunnelActive = vpnState is org.bobrdobr.vpn.core.model.VpnState.Connected ||
+        vpnState is org.bobrdobr.vpn.core.model.VpnState.Connecting ||
+        vpnState is org.bobrdobr.vpn.core.model.VpnState.Reconnecting
 
     val updateManager = remember { AppUpdateManager.getInstance(context) }
     val includePrereleases by updateManager.includePrereleases.collectAsStateWithLifecycle()
@@ -696,7 +704,7 @@ fun DiagnosticsScreen(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Text(
-                    text = "Тестирование новых сетевых транспортов и режимов обхода блокировок перед выпуском в стабильную ветку.",
+                    text = "Тестирование дополнительных режимов подключения перед выпуском в стабильную ветку.",
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = TextSecondary,
                         fontSize = 12.sp,
@@ -708,46 +716,119 @@ fun DiagnosticsScreen(
                 HorizontalDivider(color = CardBorder.copy(alpha = 0.6f), thickness = 1.dp)
                 Spacer(modifier = Modifier.height(14.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Обход белых списков (Yandex API GW)",
-                            style = MaterialTheme.typography.titleSmall.copy(
-                                fontWeight = FontWeight.Bold,
-                                color = if (wsBypassEnabled) TextPrimary else TextSecondary,
-                                fontSize = 13.5.sp
-                            )
-                        )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = "WebSocket-шим (TCP-only, без DTLS) для OpenConnect. При включении доступен только OpenConnect.",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                color = if (wsBypassEnabled) NeonPurple else TextMuted,
-                                fontSize = 11.5.sp,
-                                lineHeight = 15.sp
-                            )
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    Switch(
-                        checked = wsBypassEnabled,
-                        onCheckedChange = { viewModel.toggleWsBypass(it, context) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = BackgroundMain,
-                            checkedTrackColor = NeonPurple,
-                            uncheckedThumbColor = TextMuted,
-                            uncheckedTrackColor = BackgroundCardActive
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Режим обхода ограничений",
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            color = if (bypassMode != BypassMode.OFF) TextPrimary else TextSecondary,
+                            fontSize = 13.5.sp
                         )
                     )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = when (bypassMode) {
+                            BypassMode.AUTO -> "Автоматически определяет ограничения сети и предлагает резервный канал при недоступности прямого подключения."
+                            BypassMode.ON -> "Всегда используется резервный канал. Доступен только OpenConnect."
+                            BypassMode.OFF -> "Отключён. Все подключения выполняются напрямую."
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = if (bypassMode != BypassMode.OFF) NeonPurple else TextMuted,
+                            fontSize = 11.5.sp,
+                            lineHeight = 15.sp
+                        )
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Three-state segmented selector: Авто / Вкл / Выкл
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(BackgroundCardActive)
+                            .border(1.dp, CardBorder.copy(alpha = 0.8f), RoundedCornerShape(10.dp))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        BypassMode.entries.forEach { mode ->
+                            val selected = bypassMode == mode
+                            val accent = when (mode) {
+                                BypassMode.AUTO -> NeonCyan
+                                BypassMode.ON -> NeonPurple
+                                BypassMode.OFF -> TextSecondary
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) accent.copy(alpha = 0.22f) else Color.Transparent)
+                                    .border(
+                                        width = if (selected) 1.dp else 0.dp,
+                                        color = if (selected) accent.copy(alpha = 0.7f) else Color.Transparent,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable { viewModel.setBypassMode(mode, context) }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = if (selected) accent else TextMuted,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 12.5.sp
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
 
-                if (wsBypassEnabled) {
+                if (bypassMode == BypassMode.AUTO) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    val (envText, envColor) = when (networkEnvState) {
+                        NetworkEnvState.CHECKING -> "Сеть: выполняется проверка..." to NeonCyan
+                        NetworkEnvState.NORMAL -> "Сеть: прямое подключение доступно" to NeonEmerald
+                        NetworkEnvState.RESTRICTED -> "Сеть: обнаружены ограничения" to NeonAmber
+                        NetworkEnvState.OFFLINE -> "Сеть: нет связи" to NeonRed
+                        NetworkEnvState.UNKNOWN -> "Сеть: не проверялась" to TextMuted
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(envColor.copy(alpha = 0.1f))
+                            .border(0.5.dp, envColor.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = envText,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = envColor,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!isTunnelActive && networkEnvState != NetworkEnvState.CHECKING) {
+                            Text(
+                                text = "Проверить",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = NeonCyan,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { viewModel.recheckNetworkEnvironment(context) }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                } else if (wsBypassEnabled) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Box(
                         modifier = Modifier
@@ -758,7 +839,7 @@ fun DiagnosticsScreen(
                             .padding(horizontal = 10.dp, vertical = 7.dp)
                     ) {
                         Text(
-                            text = "Режим yc-apigw активен • TCP-only (MTU 1320) • Keepalive 35 с • Секрет защищён",
+                            text = "Резервный канал активен • Доступен только OpenConnect",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 color = NeonPurple,
                                 fontSize = 10.5.sp,

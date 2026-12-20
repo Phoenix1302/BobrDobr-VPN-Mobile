@@ -465,7 +465,7 @@ fun DashboardScreen(
                     .padding(horizontal = 10.dp, vertical = 4.dp)
             ) {
                 Text(
-                    text = "ОБХОД БЕЛЫХ СПИСКОВ • OPENCONNECT (TCP)",
+                    text = "РЕЖИМ ОБХОДА • OPENCONNECT",
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = NeonPurple,
                         fontWeight = FontWeight.Bold,

@@ -2,6 +2,8 @@ package com.bobrdobr.vpn.ui
 
 import android.app.Activity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,12 +19,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,6 +47,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.bobrdobr.vpn.R
+import com.bobrdobr.vpn.network.BypassOfferReason
 import com.bobrdobr.vpn.ui.components.UpdateDialog
 import com.bobrdobr.vpn.ui.components.UpdateNotificationBanner
 import com.bobrdobr.vpn.ui.screens.DashboardScreen
@@ -86,7 +94,16 @@ fun BobrDobrMainApp(
     }
 
     val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
+    val bypassOfferReason by viewModel.bypassOfferDialog.collectAsStateWithLifecycle()
     val activity = context as? Activity
+
+    val bypassVpnPrepareLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            viewModel.connectDirectly(context)
+        }
+    }
 
     // Intercept back gesture & hardware back buttons:
     // Hierarchically navigate back to parent screens until Dashboard, then minimize app without breaking tunnels
@@ -167,6 +184,80 @@ fun BobrDobrMainApp(
                     onDismiss = { showUpdateDialog = false },
                     onDownloadAndInstall = { rel ->
                         updateManager.downloadAndInstall(rel)
+                    }
+                )
+            }
+
+            // Auto Bypass Offer Dialog (available on any tab)
+            if (bypassOfferReason != null) {
+                val message = when (bypassOfferReason) {
+                    BypassOfferReason.PRECHECK ->
+                        "Прямое подключение к серверу сейчас недоступно, но сеть работает с ограничениями. Переключиться на режим обхода?"
+                    BypassOfferReason.AFTER_FAILURE ->
+                        "Не удалось подключиться напрямую — похоже, в сети действуют ограничения. Переключиться на режим обхода?"
+                    null -> ""
+                }
+                val dismissLabel = if (bypassOfferReason == BypassOfferReason.PRECHECK) "Попробовать обычно" else "Отмена"
+
+                AlertDialog(
+                    onDismissRequest = {
+                        viewModel.declineBypassOffer(context) { intent ->
+                            bypassVpnPrepareLauncher.launch(intent)
+                        }
+                    },
+                    containerColor = BackgroundCard,
+                    titleContentColor = TextPrimary,
+                    textContentColor = TextSecondary,
+                    title = {
+                        Text(
+                            text = "Обнаружены ограничения сети",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = TextSecondary,
+                                lineHeight = 20.sp
+                            )
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                viewModel.acceptBypassOffer(context) { intent ->
+                                    bypassVpnPrepareLauncher.launch(intent)
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = NeonPurple,
+                                contentColor = BackgroundMain
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = "Переключиться",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = {
+                                viewModel.declineBypassOffer(context) { intent ->
+                                    bypassVpnPrepareLauncher.launch(intent)
+                                }
+                            }
+                        ) {
+                            Text(
+                                text = dismissLabel,
+                                color = TextSecondary
+                            )
+                        }
                     }
                 )
             }
