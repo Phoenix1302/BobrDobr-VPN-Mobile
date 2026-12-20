@@ -330,6 +330,13 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    fun onBypassVpnPrepareCancelled() {
+        if (_bypassMode.value == BypassMode.AUTO && _bypassSessionActive.value && !isTunnelActive()) {
+            _bypassSessionActive.value = false
+            updateEffectiveBypassFlag(reconnectIfActive = false, context = appContext)
+        }
+    }
+
     fun declineBypassOffer(context: Context, launchVpnPrepare: ((Intent) -> Unit)? = null) {
         val reason = _bypassOfferDialog.value
         val targetCandidate = pendingServerForOffer

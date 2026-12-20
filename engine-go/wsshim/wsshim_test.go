@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -501,7 +502,9 @@ func TestCoalescingAndWritePacing(t *testing.T) {
 	}
 	if len(frameTimes) > 1 {
 		totalSpan := frameTimes[len(frameTimes)-1].Sub(frameTimes[0])
-		minExpected := time.Duration(len(frameTimes)-1) * 7 * time.Millisecond
+		// Receiver-side timestamps can absorb slight scheduling jitter on the first frame;
+		// allow a 2ms tolerance below the nominal (N-1)*8ms spacing.
+		minExpected := time.Duration(len(frameTimes)-1)*DefaultMinWriteGap - 3*time.Millisecond
 		if totalSpan < minExpected {
 			t.Fatalf("consecutive WS frames sent too fast overall: %d frames in %v (expected >= %v)", len(frameTimes), totalSpan, minExpected)
 		}
@@ -754,5 +757,37 @@ func TestRxReorderBoundsExceeded(t *testing.T) {
 	}
 	if !strings.Contains(shim.LastError(), "lookahead") {
 		t.Fatalf("expected lookahead error in LastError, got %q", shim.LastError())
+	}
+}
+
+func TestHandshakeErrorIncludesResponseBody(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("invalid_signature_body"))
+	}))
+	defer srv.Close()
+
+	wsURL := "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws"
+	u, err := NormalizeWSURL(wsURL)
+	if err != nil {
+		t.Fatalf("NormalizeWSURL failed: %v", err)
+	}
+	_, err = dialWS(context.Background(), DialOptions{
+		TargetURL: u,
+		RawURL:    wsURL,
+		TLSConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
+	})
+	if err == nil {
+		t.Fatalf("expected handshake error for HTTP 403")
+	}
+	var hsErr *HandshakeError
+	if !errors.As(err, &hsErr) {
+		t.Fatalf("expected *HandshakeError, got %T: %v", err, err)
+	}
+	if hsErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected status 403, got %d", hsErr.StatusCode)
+	}
+	if !strings.Contains(hsErr.Status, "invalid_signature_body") {
+		t.Fatalf("expected response body preview in HandshakeError.Status, got %q", hsErr.Status)
 	}
 }

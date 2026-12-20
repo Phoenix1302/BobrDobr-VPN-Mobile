@@ -66,11 +66,23 @@ class BootReceiver : BroadcastReceiver() {
                     val repo = ServerRepository.getInstance(context)
                     val servers = repo.allServers.value
 
+                    val savedMode = prefs.getString(com.bobrdobr.vpn.ui.viewmodel.MainViewModel.KEY_BYPASS_MODE, null)
+                    val wsBypassOn = if (savedMode != null) {
+                        com.bobrdobr.vpn.network.BypassMode.fromPref(savedMode) == com.bobrdobr.vpn.network.BypassMode.ON
+                    } else {
+                        prefs.getBoolean(com.bobrdobr.vpn.ui.viewmodel.MainViewModel.KEY_WS_BYPASS_ENABLED, false)
+                    }
+                    val eligibleServers = if (wsBypassOn) {
+                        servers.filter { it.protocol == org.bobrdobr.vpn.core.model.VpnProtocol.OPENCONNECT }
+                    } else {
+                        servers
+                    }
+
                     val savedServerId = prefs.getString(KEY_SELECTED_SERVER_ID, null)
                     val targetServer = if (!savedServerId.isNullOrBlank()) {
-                        servers.firstOrNull { it.id == savedServerId } ?: servers.firstOrNull()
+                        eligibleServers.firstOrNull { it.id == savedServerId } ?: eligibleServers.firstOrNull()
                     } else {
-                        servers.firstOrNull()
+                        eligibleServers.firstOrNull()
                     }
 
                     if (targetServer == null) {
@@ -87,13 +99,20 @@ class BootReceiver : BroadcastReceiver() {
                     val bypassEnabled = prefs.getBoolean(KEY_BYPASS_ENABLED, false)
                     val bypassSubnets = prefs.getString(KEY_BYPASS_SUBNETS, "") ?: ""
                     val selectedDns = prefs.getString(KEY_SELECTED_DNS, "Cloudflare") ?: "Cloudflare"
+                    val killSwitchEnabled = prefs.getBoolean(com.bobrdobr.vpn.ui.viewmodel.MainViewModel.KEY_KILL_SWITCH, false)
 
                     val config = TunnelConfigAssembler.assemble(
                         context = context,
                         profile = targetServer,
                         bypassEnabled = bypassEnabled,
                         bypassSubnetsRaw = bypassSubnets,
-                        fallbackDnsSelection = selectedDns
+                        fallbackDnsSelection = selectedDns,
+                        killSwitchEnabled = killSwitchEnabled,
+                        wsBypassEnabled = wsBypassOn,
+                        wsUrl = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_URL,
+                        wsAuthSecret = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_AUTH_SECRET,
+                        wsMode = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_MODE,
+                        wsPingIntervalSec = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_PING_SEC
                     )
 
                     DebugLogger.i(TAG, "Auto-connecting to server '${targetServer.name}' on boot...")

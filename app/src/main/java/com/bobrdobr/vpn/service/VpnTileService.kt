@@ -82,11 +82,22 @@ class VpnTileService : TileService() {
                     val repo = com.bobrdobr.vpn.repository.ServerRepository.getInstance(this)
                     val prefs = getSharedPreferences("bobrdobr_vpn_prefs", Context.MODE_PRIVATE)
                     val servers = repo.allServers.value
+                    val savedMode = prefs.getString(com.bobrdobr.vpn.ui.viewmodel.MainViewModel.KEY_BYPASS_MODE, null)
+                    val wsBypassOn = if (savedMode != null) {
+                        com.bobrdobr.vpn.network.BypassMode.fromPref(savedMode) == com.bobrdobr.vpn.network.BypassMode.ON
+                    } else {
+                        prefs.getBoolean(com.bobrdobr.vpn.ui.viewmodel.MainViewModel.KEY_WS_BYPASS_ENABLED, false)
+                    }
+                    val eligibleServers = if (wsBypassOn) {
+                        servers.filter { it.protocol == org.bobrdobr.vpn.core.model.VpnProtocol.OPENCONNECT }
+                    } else {
+                        servers
+                    }
                     val savedServerId = prefs.getString("key_selected_server_id", null)
                     val targetServer = if (!savedServerId.isNullOrBlank()) {
-                        servers.firstOrNull { it.id == savedServerId } ?: servers.firstOrNull()
+                        eligibleServers.firstOrNull { it.id == savedServerId } ?: eligibleServers.firstOrNull()
                     } else {
-                        servers.firstOrNull()
+                        eligibleServers.firstOrNull()
                     }
 
                     val subManager = com.bobrdobr.vpn.subscription.SubscriptionManager.getInstance(this)
@@ -103,7 +114,12 @@ class VpnTileService : TileService() {
                             bypassEnabled = bypassEnabled,
                             bypassSubnetsRaw = bypassSubnets,
                             fallbackDnsSelection = selectedDns,
-                            killSwitchEnabled = killSwitchEnabled
+                            killSwitchEnabled = killSwitchEnabled,
+                            wsBypassEnabled = wsBypassOn,
+                            wsUrl = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_URL,
+                            wsAuthSecret = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_AUTH_SECRET,
+                            wsMode = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_MODE,
+                            wsPingIntervalSec = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_PING_SEC
                         )
                         VpnTunnelService.start(this, config)
                     } else {

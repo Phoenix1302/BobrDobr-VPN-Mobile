@@ -220,19 +220,21 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 		_ = transport.Close()
 		return nil, fmt.Errorf("ws upgrade read failed: %w", err)
 	}
-	_ = resp.Body.Close()
-
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		bodyPreview := ""
 		if resp.Body != nil {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
 			bodyPreview = strings.TrimSpace(string(b))
+			_ = resp.Body.Close()
 		}
 		_ = transport.Close()
 		if bodyPreview != "" {
 			return nil, &HandshakeError{StatusCode: resp.StatusCode, Status: fmt.Sprintf("%s (body=%q)", resp.Status, bodyPreview)}
 		}
 		return nil, &HandshakeError{StatusCode: resp.StatusCode, Status: resp.Status}
+	}
+	if resp.Body != nil {
+		_ = resp.Body.Close()
 	}
 
 	expectedAccept := computeAcceptKey(wsKey)
@@ -312,7 +314,9 @@ func (c *wsConn) WriteFrame(opcode byte, payload []byte) error {
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, err := c.conn.Write(frame)
-	c.lastWriteAt = time.Now()
+	if err == nil && opcode != opClose {
+		c.lastWriteAt = time.Now()
+	}
 	return err
 }
 

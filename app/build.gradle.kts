@@ -16,7 +16,7 @@ android {
         applicationId = "com.bobrdobr.vpn"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 115
+        versionCode = 116
         versionName = "1.1.0-pre"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

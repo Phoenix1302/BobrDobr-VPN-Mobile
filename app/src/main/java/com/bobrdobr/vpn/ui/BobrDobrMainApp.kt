@@ -102,6 +102,8 @@ fun BobrDobrMainApp(
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             viewModel.connectDirectly(context)
+        } else {
+            viewModel.onBypassVpnPrepareCancelled()
         }
     }
 
