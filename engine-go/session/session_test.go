@@ -3,11 +3,26 @@ package session
 import (
 	"encoding/binary"
 	"net"
+	"os"
 	"testing"
 	"time"
 
 	"openconnect-worker/proto"
 )
+
+func TestFirstTerminationWins(t *testing.T) {
+	for _, bye := range []bool{false, true} {
+		s := &ConnSession{}
+		if bye {
+			s.SetCloseReason("peer BYE")
+		}
+		s.SetTransportError("read", os.ErrDeadlineExceeded)
+		s.SetCloseReason("closed")
+		if s.TransportTimedOut() == bye {
+			t.Fatal("incorrect termination classification")
+		}
+	}
+}
 
 func TestSendByePacket(t *testing.T) {
 	clientConn, serverConn := net.Pipe()

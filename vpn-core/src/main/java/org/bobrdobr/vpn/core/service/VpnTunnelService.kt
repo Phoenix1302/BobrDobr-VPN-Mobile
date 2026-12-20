@@ -32,6 +32,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.bobrdobr.vpn.core.engine.JniBridge
 import org.bobrdobr.vpn.core.engine.NativeEngineController
 import org.bobrdobr.vpn.core.logger.DebugLogger
@@ -146,10 +147,10 @@ class VpnTunnelService : VpnService(), SocketProtector {
     private lateinit var engineController: NativeEngineController
 
     private var activeConfig: TunnelConfig? = null
-    private var currentPhysicalNetwork: Network? = null
-    private val physicalNetworks = mutableMapOf<Network, NetworkCapabilities>()
+    @Volatile private var currentPhysicalNetwork: Network? = null
+    private val physicalNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
     private var networkChangeJob: Job? = null
-    private var connectionNetwork: Network? = null
+    @Volatile private var connectionNetwork: Network? = null
     private var requestedConfig: TunnelConfig? = null
 
     private var tunPfd: ParcelFileDescriptor? = null
@@ -183,6 +184,15 @@ class VpnTunnelService : VpnService(), SocketProtector {
             onStateChanged = { sessionId, state ->
                 serviceScope.launch {
                     if (sessionId != sessionCounter.get()) return@launch
+                    val requested = requestedConfig
+                    if (shouldRestartWsTunnel(_vpnState.value, state, requested, isUserInitiatedStop)) {
+                        stopPingMonitor()
+                        launchConnection(
+                            requireNotNull(requested), currentPhysicalNetwork ?: connectionNetwork,
+                            reconnecting = true, reason = "WebSocket stream ended"
+                        )
+                        return@launch
+                    }
                     if (state is VpnState.Error && !isAuthOrPolicyError(state.message)) {
                         if (maybeTriggerAutoBypassFallback(state.message, sessionId)) {
                             return@launch
@@ -812,9 +822,9 @@ class VpnTunnelService : VpnService(), SocketProtector {
         // Launch native engine
         val protector = SocketProtector { fd ->
             if (sessionId != sessionCounter.get()) return@SocketProtector false
-            val targetNetwork = currentPhysicalNetwork?.takeIf { it in physicalNetworks }
-                ?: network?.takeIf { it in physicalNetworks }
-                ?: connectionNetwork?.takeIf { it in physicalNetworks }
+            val targetNetwork = currentPhysicalNetwork?.takeIf(physicalNetworks::containsKey)
+                ?: network?.takeIf(physicalNetworks::containsKey)
+                ?: connectionNetwork?.takeIf(physicalNetworks::containsKey)
                 ?: network
             prepareTransportSocket(fd, targetNetwork)
         }
@@ -929,16 +939,44 @@ class VpnTunnelService : VpnService(), SocketProtector {
                     it.value.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                 }?.key ?: validated.keys.firstOrNull { it == currentPhysicalNetwork }
                     ?: validated.keys.firstOrNull()
-                    ?: currentPhysicalNetwork?.takeIf { it in physicalNetworks }
-                    ?: defaultNetwork?.takeIf { it in physicalNetworks }
+                    ?: currentPhysicalNetwork?.takeIf(physicalNetworks::containsKey)
+                    ?: defaultNetwork?.takeIf(physicalNetworks::containsKey)
                     ?: physicalNetworks.keys.firstOrNull()
             }
             currentPhysicalNetwork = selected
             val config = requestedConfig ?: return@launch
             if (selected == null || selected == connectionNetwork || isUserInitiatedStop) return@launch
             if (_vpnState.value is VpnState.Disconnecting) return@launch
+            val sessionId = sessionCounter.get()
+            if (_vpnState.value is VpnState.Connected && config.usesYcStream()) {
+                val latest = withContext(Dispatchers.IO) {
+                    try {
+                        (application as? TransportConfigProvider)?.refreshTransportConfig(config) ?: config
+                    } catch (_: IllegalArgumentException) {
+                        null // launchConnection handles an unavailable mandatory profile
+                    }
+                }
+                val keepWs = latest == config && !directReachable(config, selected)
+                if (!isActive || sessionId != sessionCounter.get() || isUserInitiatedStop) return@launch
+                if (keepWs && _vpnState.value is VpnState.Connected &&
+                    engineController.updateNetwork(selected.networkHandle).isSuccess
+                ) {
+                    connectionNetwork = selected
+                    lastTransportDesc = describeTransport(selected)
+                    setUnderlyingNetworks(arrayOf(selected))
+                    return@launch
+                }
+            }
             launchConnection(config, selected, reconnecting = true)
         }
+    }
+
+    private suspend fun directReachable(config: TunnelConfig, network: Network): Boolean {
+        if (!config.autoBypassEnabled) return false
+        val (host, port, sni) = config.extractDirectEndpoint() ?: return false
+        return DirectReachabilityProbe.isDirectOpenConnectReachable(
+            network, host, port, sni, cachedIp = resolvedIpCache[host]
+        ).reachable
     }
 
     private fun describeTransport(network: Network?): String {
@@ -992,7 +1030,8 @@ class VpnTunnelService : VpnService(), SocketProtector {
         config: TunnelConfig,
         network: Network?,
         reconnecting: Boolean,
-        fallbackAttempted: Boolean = false
+        fallbackAttempted: Boolean = false,
+        reason: String = "Physical network changed"
     ) {
         connectJob?.cancel()
         watchdogJob?.cancel()
@@ -1007,7 +1046,7 @@ class VpnTunnelService : VpnService(), SocketProtector {
         sessionIsReconnect = reconnecting
         sessionFallbackAttempted = fallbackAttempted
         if (reconnecting) {
-            val state = VpnState.Reconnecting(config.protocol, reason = "Physical network changed")
+            val state = VpnState.Reconnecting(config.protocol, reason = reason)
             _vpnState.value = state
             updateNotification(state)
         }

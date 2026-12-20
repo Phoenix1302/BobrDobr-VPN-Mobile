@@ -2,11 +2,9 @@ package vpn
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -57,7 +55,7 @@ func initTunnelParams() map[string]string {
 func createConnectRequest(urlStr string, headers map[string]string) (*http.Request, error) {
 	req, err := http.NewRequest("CONNECT", urlStr, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create CONNECT request: %w", err)
+		return nil, fmt.Errorf("invalid CSTP CONNECT endpoint")
 	}
 
 	if auth.Prof.HttpHost != "" {
@@ -193,26 +191,14 @@ func SetupTunnel(protectFn utils.ProtectSocketFn) (*session.ConnSession, error) 
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		var bodyStr string
-		if resp.Body != nil {
-			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			bodyStr = string(bodyBytes)
-			_ = resp.Body.Close()
-		}
-		base.Error(fmt.Sprintf("CSTP tunnel negotiation failed! Status: %s (code %d). Headers: %v. Body: %s",
-			resp.Status, resp.StatusCode, resp.Header, bodyStr))
-
 		if auth.Conn != nil {
 			_ = auth.Conn.Close()
 			auth.Conn = nil
 		}
-		return nil, fmt.Errorf("CSTP tunnel negotiation failed with status: %s (code %d): %s", resp.Status, resp.StatusCode, bodyStr)
-	}
-
-	if base.Cfg.LogLevel == "Debug" {
-		buf := bytes.NewBuffer(nil)
-		_ = resp.Header.Write(buf)
-		base.Debug("CSTP response headers:\n", buf.String())
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, fmt.Errorf("CSTP tunnel negotiation failed: HTTP %d", resp.StatusCode)
 	}
 
 	cSess := session.Sess.NewConnSession(&resp.Header)

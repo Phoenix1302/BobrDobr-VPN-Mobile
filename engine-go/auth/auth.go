@@ -215,14 +215,6 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 		_ = t.Execute(tplBuffer, &profCopy)
 	}
 
-	if base.Cfg.LogLevel == "Debug" {
-		post := tplBuffer.String()
-		if typ == tplAuthReply {
-			post = utils.RemoveBetween(post, "<auth>", "</auth>")
-		}
-		base.Debug(post)
-	}
-
 	reqUrl := fmt.Sprintf("%s%s%s", Prof.Scheme, Prof.HostWithPort, path)
 	if Prof.SecretKey != "" {
 		if strings.Contains(reqUrl, "?") {
@@ -234,7 +226,7 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 
 	req, err := http.NewRequest("POST", reqUrl, tplBuffer)
 	if err != nil {
-		return err
+		return errors.New("invalid authentication endpoint")
 	}
 	if Prof.HttpHost != "" {
 		req.Host = Prof.HttpHost
@@ -245,11 +237,7 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 			req.Host = Prof.SNI
 		}
 	}
-	safeLogUrl := fmt.Sprintf("%s%s%s", Prof.Scheme, Prof.HostWithPort, path)
-	if Prof.SecretKey != "" {
-		safeLogUrl += "?***"
-	}
-	base.Info("POST", safeLogUrl, "Host:", req.Host)
+	base.Info("Authentication POST, Host:", req.Host)
 
 	utils.SetCommonHeader(req)
 	for k, v := range reqHeaders {
@@ -275,16 +263,13 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 		return err
 	}
 	defer resp.Body.Close()
-	base.Info("Got HTTP response:", resp.Status)
+	base.Info("Authentication HTTP status:", resp.StatusCode)
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		_ = Conn.Close()
 		Conn = nil
 		return err
-	}
-	if base.Cfg.LogLevel == "Debug" {
-		base.Debug(string(body))
 	}
 
 	if resp.StatusCode == http.StatusOK {
@@ -301,7 +286,7 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 
 	_ = Conn.Close()
 	Conn = nil
-	return fmt.Errorf("auth error %s", resp.Status)
+	return fmt.Errorf("auth error HTTP %d", resp.StatusCode)
 }
 
 var templateInit = `<?xml version="1.0" encoding="UTF-8"?>

@@ -53,14 +53,14 @@ func TestGenerateTokenAndRedactURL(t *testing.T) {
 		t.Fatalf("unexpected ts: %s", parts[0])
 	}
 	if len(parts[1]) < 8 {
-		t.Fatalf("nonce too short: %s", parts[1])
+		t.Fatal("nonce too short")
 	}
 
 	mac := hmac.New(sha256.New, []byte(testSecret))
 	mac.Write([]byte(sid + "|" + parts[0] + "|" + parts[1]))
 	expectedSig := hex.EncodeToString(mac.Sum(nil))
 	if parts[2] != expectedSig {
-		t.Fatalf("hmac mismatch: got %s want %s", parts[2], expectedSig)
+		t.Fatal("hmac mismatch")
 	}
 
 	u, err := NormalizeWSURL("wss://example.apigw.yandexcloud.net")
@@ -72,11 +72,11 @@ func TestGenerateTokenAndRedactURL(t *testing.T) {
 	}
 	full := BuildConnectURL(u, sid, tok, true, 42)
 	if !strings.Contains(full, "ack=42") || !strings.Contains(full, "sid="+sid) {
-		t.Fatalf("unexpected connect URL: %s", full)
+		t.Fatal("unexpected connect URL parameters")
 	}
 	redacted := RedactURL(u)
 	if strings.Contains(redacted, tok) || strings.Contains(redacted, "sid=") {
-		t.Fatalf("redacted URL leaked query: %s", redacted)
+		t.Fatal("redacted URL leaked query")
 	}
 }
 
@@ -377,7 +377,7 @@ func TestShimFragmentationChunkingPingRotateAndSecretHygiene(t *testing.T) {
 	}
 	for _, line := range gotLogs {
 		if strings.Contains(line, testSecret) || strings.Contains(line, "token=") {
-			t.Fatalf("secret leaked in log line: %s", line)
+			t.Fatal("secret leaked in log line")
 		}
 	}
 	mu.Unlock()
@@ -404,7 +404,7 @@ func TestHandshake403Rejected(t *testing.T) {
 		t.Fatalf("expected 403 in error, got: %v", err)
 	}
 	if strings.Contains(err.Error(), tok) || strings.Contains(err.Error(), testSecret) {
-		t.Fatalf("token/secret leaked in error: %v", err)
+		t.Fatal("token/secret leaked in error")
 	}
 }
 
@@ -624,13 +624,13 @@ func TestRxReorderAndDedup(t *testing.T) {
 		}
 
 		// Deliver out-of-order, duplicated, and partially overlapping chunks.
-		sendData(20, c2)                           // OOO future chunk
-		sendData(30, c3)                           // OOO future chunk
-		sendData(20, c2)                           // duplicate of buffered chunk
-		sendData(0, c0)                            // contiguous start
-		sendData(0, c0)                            // full duplicate behind expected
-		sendData(5, append(c0[5:], c1...))         // partial overlap [5, 20) -> drains c1, c2, c3!
-		sendData(15, c1[5:])                       // duplicate completely behind expected
+		sendData(20, c2)                   // OOO future chunk
+		sendData(30, c3)                   // OOO future chunk
+		sendData(20, c2)                   // duplicate of buffered chunk
+		sendData(0, c0)                    // contiguous start
+		sendData(0, c0)                    // full duplicate behind expected
+		sendData(5, append(c0[5:], c1...)) // partial overlap [5, 20) -> drains c1, c2, c3!
+		sendData(15, c1[5:])               // duplicate completely behind expected
 
 		for {
 			op, _, err := serverReadMaskedFrame(rw)
@@ -677,14 +677,14 @@ func TestRxReorderAndDedup(t *testing.T) {
 		t.Fatalf("failed reading reordered payload: %v", err)
 	}
 	if !bytes.Equal(got, expected) {
-		t.Fatalf("reordered payload mismatch: got %q want %q", got, expected)
+		t.Fatal("reordered payload mismatch")
 	}
 
 	// Ensure trailing duplicate is dropped and does not leak extra bytes onto TCP.
 	_ = localConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
 	extra := make([]byte, 16)
 	if n, err := localConn.Read(extra); n > 0 {
-		t.Fatalf("unexpected trailing duplicate bytes on TCP: %q (err=%v)", extra[:n], err)
+		t.Fatalf("unexpected trailing duplicate bytes on TCP: %d (err=%v)", n, err)
 	}
 
 	_ = localConn.Close()
@@ -760,7 +760,7 @@ func TestRxReorderBoundsExceeded(t *testing.T) {
 	}
 }
 
-func TestHandshakeErrorIncludesResponseBody(t *testing.T) {
+func TestHandshakeErrorRedactsResponseBody(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte("invalid_signature_body"))
@@ -787,8 +787,28 @@ func TestHandshakeErrorIncludesResponseBody(t *testing.T) {
 	if hsErr.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected status 403, got %d", hsErr.StatusCode)
 	}
-	if !strings.Contains(hsErr.Status, "invalid_signature_body") {
-		t.Fatalf("expected response body preview in HandshakeError.Status, got %q", hsErr.Status)
+	if strings.Contains(hsErr.Error(), "invalid_signature_body") || !hsErr.terminal() {
+		t.Fatal("403 must be terminal without exposing its response body")
+	}
+}
+
+func TestStructuredRejection(t *testing.T) {
+	for _, tc := range []struct {
+		status     int
+		body, code string
+	}{
+		{400, `{"error":"invalid_ack"}`, "invalid_ack"},
+		{409, `{"error":"replay_unavailable"}`, "replay_unavailable"},
+		{409, `{"error":"seq_gap"}`, ""},
+		{400, `{"message":"invalid_ack"}`, ""},
+		{409, `{"error":"invalid_ack"}`, ""},
+		{503, `{"error":"replay_unavailable"}`, ""},
+		{400, `{"error":"invalid_ack"}` + strings.Repeat(" ", 1024), ""},
+	} {
+		err := rejection(tc.status, strings.NewReader(tc.body))
+		if err.Code != tc.code || err.terminal() != (tc.code != "") {
+			t.Errorf("HTTP %d: unexpected classification %q", tc.status, err.Code)
+		}
 	}
 }
 
@@ -826,7 +846,7 @@ func TestStartValidationAndRawUTF8Secret(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected error for short auth_secret")
 	} else if strings.Contains(err.Error(), shortSecret) {
-		t.Fatalf("short secret leaked in error: %v", err)
+		t.Fatal("short secret leaked in error")
 	}
 
 	if _, err := Start(ctx, Config{
@@ -863,6 +883,6 @@ func TestStartValidationAndRawUTF8Secret(t *testing.T) {
 	macRaw := hmac.New(sha256.New, []byte(hexStrSecret))
 	macRaw.Write([]byte(sid + "|" + parts[0] + "|" + parts[1]))
 	if got, want := parts[2], hex.EncodeToString(macRaw.Sum(nil)); got != want {
-		t.Fatalf("HMAC mismatch for raw UTF-8 secret: got %s want %s", got, want)
+		t.Fatal("HMAC mismatch for raw UTF-8 secret")
 	}
 }

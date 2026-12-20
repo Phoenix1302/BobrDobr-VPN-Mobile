@@ -67,6 +67,8 @@ var (
 	activeTunFile       *os.File
 	activeCSess         *session.ConnSession
 	activeWsShim        *wsshim.Shim
+	activeWsTunnel      atomic.Pointer[wsshim.Tunnel]
+	disconnectDone      chan struct{}
 	globalProtectCb     C.protect_callback_fn
 	globalStatusCb      C.status_callback_fn
 	globalTunConfigCb   C.tun_config_callback_fn
@@ -804,6 +806,15 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 		return failConnect(C.ENGINE_ERR_GENERIC)
 	}
 
+	// SetupTunnel may have replaced the XML authentication connection. Only
+	// this loopback peer can request recovery of the established CSTP tunnel.
+	var wsTunnel *wsshim.Tunnel
+	tunnelMu.Lock()
+	if activeWsShim != nil && auth.Conn != nil {
+		wsTunnel = activeWsShim.TunnelFor(auth.Conn.LocalAddr())
+	}
+	tunnelMu.Unlock()
+
 	// Step 3: Wrap Android TUN File Descriptor (Two-Phase or Pre-allocated)
 	var tunFile *os.File
 	if tcb != nil {
@@ -895,6 +906,7 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 
 	activeTunFile = tunFile
 	activeCSess = cSess
+	activeWsTunnel.Store(wsTunnel)
 	isRunning = true
 	setEngineStateLocked(engineStateConnected)
 	nowMs := uint64(time.Now().UnixMilli())
@@ -909,36 +921,38 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 	currentTxSpeedBps = 0
 	speedMu.Unlock()
 
+	// Publish CONNECTED before the watcher can report an immediate close.
+	base.Info("Go AnyConnect VPN Engine started successfully")
+	reportStatus(C.STATUS_CONNECTED, "Connected to AnyConnect server")
+
 	// Launch server disconnect watcher goroutine
 	go func(sess *session.ConnSession, f *os.File) {
 		<-sess.CloseChan
 		tunnelMu.Lock()
-		defer tunnelMu.Unlock()
 		if activeCSess == sess && engineState == engineStateConnected {
 			isRunning = false
-			setEngineStateLocked(engineStateDisconnected)
+			setEngineStateLocked(engineStateDisconnecting)
+			disconnectDone = make(chan struct{})
 			activeCSess = nil
 			activeTunFile = nil
+			activeWsTunnel.Store(nil)
+			shim := activeWsShim
+			activeWsShim = nil
+			conn := auth.Conn
+			auth.Conn = nil
+			connectCancel = nil
+			tunnelMu.Unlock()
+			shimErr, shimStats, recoverable := wsTunnel.DisconnectResult(sess.TransportTimedOut())
+			cancel()
 			if f != nil {
 				_ = f.Close()
 			}
-			if auth.Conn != nil {
-				_ = auth.Conn.Close()
-				auth.Conn = nil
+			if conn != nil {
+				_ = conn.Close()
 			}
 			reason := sess.CloseReason()
-			shim := activeWsShim
-			activeWsShim = nil
-			shimErr := ""
-			shimStats := ""
 			if shim != nil {
-				// Briefly let wsshim record its close/read error before reporting.
-				for i := 0; i < 6 && shim.LastError() == ""; i++ {
-					time.Sleep(15 * time.Millisecond)
-				}
-				shimErr = shim.LastError()
-				shimStats = shim.LastStats()
-				go func(s *wsshim.Shim) { _ = s.Close() }(shim)
+				_ = shim.Close()
 			}
 			msg := "Server closed connection"
 			if reason != "" {
@@ -951,14 +965,20 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 				msg += " | " + shimStats
 			}
 			base.Info("AnyConnect disconnect:", msg)
-			reportStatus(C.STATUS_DISCONNECTED, msg)
+			tunnelMu.Lock()
+			setEngineStateLocked(engineStateDisconnected)
+			if recoverable {
+				reportStatus(C.STATUS_RECONNECTING, msg)
+			} else {
+				reportStatus(C.STATUS_DISCONNECTED, msg)
+			}
+			close(disconnectDone)
+			disconnectDone = nil
 		}
+		tunnelMu.Unlock()
 	}(cSess, tunFile)
 
 	tunnelMu.Unlock()
-
-	base.Info("Go AnyConnect VPN Engine started successfully")
-	reportStatus(C.STATUS_CONNECTED, "Connected to AnyConnect server")
 
 	return C.ENGINE_SUCCESS
 }
@@ -995,13 +1015,18 @@ func stop_tunnel() C.int {
 	}
 
 	if engineState == engineStateDisconnecting {
+		done := disconnectDone
 		tunnelMu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return C.ENGINE_SUCCESS
 	}
 
 	setEngineStateLocked(engineStateDisconnecting)
 	cSess := activeCSess
 	activeCSess = nil
+	activeWsTunnel.Store(nil)
 	conn := auth.Conn
 	auth.Conn = nil
 	tunFile := activeTunFile
@@ -1054,6 +1079,9 @@ func stop_tunnel() C.int {
 //export update_network
 func update_network(net_id C.int64_t) C.int {
 	currentNetId.Store(int64(net_id))
+	if activeWsTunnel.Load().NetworkChanged() {
+		return C.ENGINE_SUCCESS
+	}
 	base.Warn("Go Engine cannot rebind an established CSTP/DTLS socket in place; requesting reconnect for net_id =", int64(net_id))
 	return C.ENGINE_ERR_GENERIC
 }

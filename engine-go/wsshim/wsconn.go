@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -38,11 +39,38 @@ const (
 // HandshakeError is returned when the server rejects the WebSocket upgrade request.
 type HandshakeError struct {
 	StatusCode int
-	Status     string
+	Code       string // Only recognized, status-matched bridge errors are exposed.
 }
 
 func (e *HandshakeError) Error() string {
-	return fmt.Sprintf("websocket upgrade rejected: HTTP %s", e.Status)
+	msg := fmt.Sprintf("websocket upgrade rejected: HTTP %d", e.StatusCode)
+	if e.Code != "" {
+		msg += " " + e.Code
+	}
+	return msg
+}
+
+func (e *HandshakeError) terminal() bool {
+	return e.StatusCode == http.StatusForbidden || e.Code != ""
+}
+
+func rejection(status int, body io.Reader) *HandshakeError {
+	err := &HandshakeError{StatusCode: status}
+	if status != http.StatusBadRequest && status != http.StatusConflict {
+		return err
+	}
+	const limit = 1024
+	data, readErr := io.ReadAll(io.LimitReader(body, limit+1))
+	var response struct {
+		Error string `json:"error"`
+	}
+	if readErr == nil && len(data) <= limit && json.Unmarshal(data, &response) == nil {
+		if (status == http.StatusBadRequest && response.Error == "invalid_ack") ||
+			(status == http.StatusConflict && response.Error == "replay_unavailable") {
+			err.Code = response.Error
+		}
+	}
+	return err
 }
 
 // CloseError is returned when the peer sends an RFC 6455 close frame.
@@ -70,7 +98,8 @@ type wsConn struct {
 	conn        net.Conn
 	br          *bufio.Reader
 	wmu         sync.Mutex
-	closed      bool
+	closed      chan struct{}
+	closeOnce   sync.Once
 	minWriteGap time.Duration
 	lastWriteAt time.Time
 	tlsVersion  string
@@ -138,6 +167,8 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 		_ = tc.SetNoDelay(true)
 	}
 
+	stopCancel := context.AfterFunc(dialCtx, func() { _ = tcpConn.Close() })
+	defer stopCancel()
 	var transport net.Conn = tcpConn
 	tlsVer := "plain"
 	alpnProto := ""
@@ -218,20 +249,15 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 	resp, err := http.ReadResponse(br, dummyReq)
 	if err != nil {
 		_ = transport.Close()
-		return nil, fmt.Errorf("ws upgrade read failed: %w", err)
+		// HTTP parse errors may contain raw status lines or headers.
+		return nil, errors.New("ws upgrade read failed")
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		bodyPreview := ""
-		if resp.Body != nil {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-			bodyPreview = strings.TrimSpace(string(b))
-			_ = resp.Body.Close()
-		}
-		_ = transport.Close()
-		if bodyPreview != "" {
-			return nil, &HandshakeError{StatusCode: resp.StatusCode, Status: fmt.Sprintf("%s (body=%q)", resp.Status, bodyPreview)}
-		}
-		return nil, &HandshakeError{StatusCode: resp.StatusCode, Status: resp.Status}
+		_ = transport.SetReadDeadline(time.Now().Add(time.Second))
+		rejected := rejection(resp.StatusCode, resp.Body)
+		_ = tcpConn.Close() // prevent Body.Close from draining an unbounded response
+		_ = resp.Body.Close()
+		return nil, rejected
 	}
 	if resp.Body != nil {
 		_ = resp.Body.Close()
@@ -244,8 +270,12 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 		return nil, fmt.Errorf("invalid Sec-WebSocket-Accept in upgrade response (present=%t, len=%d)", gotAccept != "", len(gotAccept))
 	}
 
+	if !stopCancel() || dialCtx.Err() != nil {
+		_ = tcpConn.Close()
+		return nil, dialCtx.Err()
+	}
 	_ = transport.SetDeadline(time.Time{})
-	return &wsConn{conn: transport, br: br, minWriteGap: opts.MinWriteGap, tlsVersion: tlsVer, alpn: alpnProto}, nil
+	return &wsConn{conn: transport, br: br, closed: make(chan struct{}), minWriteGap: opts.MinWriteGap, tlsVersion: tlsVer, alpn: alpnProto}, nil
 }
 
 func computeAcceptKey(clientKey string) string {
@@ -259,8 +289,10 @@ func computeAcceptKey(clientKey string) string {
 func (c *wsConn) WriteFrame(opcode byte, payload []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	if c.closed {
+	select {
+	case <-c.closed:
 		return net.ErrClosed
+	default:
 	}
 
 	n := len(payload)
@@ -304,7 +336,13 @@ func (c *wsConn) WriteFrame(opcode byte, payload []byte) error {
 
 	if c.minWriteGap > 0 && opcode != opClose && !c.lastWriteAt.IsZero() {
 		if elapsed := time.Since(c.lastWriteAt); elapsed < c.minWriteGap {
-			time.Sleep(c.minWriteGap - elapsed)
+			timer := time.NewTimer(c.minWriteGap - elapsed)
+			select {
+			case <-c.closed:
+				timer.Stop()
+				return net.ErrClosed
+			case <-timer.C:
+			}
 		}
 	}
 
@@ -481,12 +519,15 @@ func (c *wsConn) ReadMessage(readTimeout time.Duration) (byte, []byte, error) {
 }
 
 func (c *wsConn) Close() error {
-	c.wmu.Lock()
-	if c.closed {
-		c.wmu.Unlock()
-		return nil
-	}
-	c.closed = true
-	c.wmu.Unlock()
-	return c.conn.Close()
+	var err error
+	c.closeOnce.Do(func() {
+		close(c.closed)
+		// Interrupt even a writer blocked in the kernel or TLS shutdown.
+		if tlsConn, ok := c.conn.(*tls.Conn); ok {
+			err = tlsConn.NetConn().Close()
+		} else {
+			err = c.conn.Close()
+		}
+	})
+	return err
 }

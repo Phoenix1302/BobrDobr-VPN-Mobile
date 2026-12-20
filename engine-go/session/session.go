@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/http"
 	"strconv"
@@ -65,7 +66,25 @@ type ConnSession struct {
 	ResetTLSReadDead  atomic.Bool
 	ResetDTLSReadDead atomic.Bool
 
-	closeReason atomic.Value // string (first non-empty reason wins)
+	closeReason atomic.Pointer[termination] // first reason wins
+}
+
+type termination struct {
+	reason  string
+	timeout bool
+}
+
+func (cSess *ConnSession) SetTransportError(operation string, err error) {
+	var ne net.Error
+	cSess.closeReason.CompareAndSwap(nil, &termination{
+		reason:  operation + ": " + err.Error(),
+		timeout: errors.As(err, &ne) && ne.Timeout(),
+	})
+}
+
+func (cSess *ConnSession) TransportTimedOut() bool {
+	r := cSess.closeReason.Load()
+	return r != nil && r.timeout
 }
 
 // SetCloseReason records the first reason why this session terminated.
@@ -73,13 +92,15 @@ func (cSess *ConnSession) SetCloseReason(reason string) {
 	if reason == "" {
 		return
 	}
-	cSess.closeReason.CompareAndSwap(nil, reason)
+	cSess.closeReason.CompareAndSwap(nil, &termination{reason: reason})
 }
 
 // CloseReason returns the recorded termination reason, if any.
 func (cSess *ConnSession) CloseReason() string {
-	v, _ := cSess.closeReason.Load().(string)
-	return v
+	if r := cSess.closeReason.Load(); r != nil {
+		return r.reason
+	}
+	return ""
 }
 
 type DtlsSession struct {
@@ -89,12 +110,12 @@ type DtlsSession struct {
 
 func (sess *Session) NewConnSession(header *http.Header) *ConnSession {
 	cSess := &ConnSession{
-		Sess:          sess,
-		LocalAddress:  base.LocalInterface.Ip4,
-		CloseChan:     make(chan struct{}),
-		DtlsSetupChan: make(chan struct{}),
-		PayloadIn:     make(chan *proto.Payload, 256),
-		PayloadOutTLS: make(chan *proto.Payload, 256),
+		Sess:           sess,
+		LocalAddress:   base.LocalInterface.Ip4,
+		CloseChan:      make(chan struct{}),
+		DtlsSetupChan:  make(chan struct{}),
+		PayloadIn:      make(chan *proto.Payload, 256),
+		PayloadOutTLS:  make(chan *proto.Payload, 256),
 		PayloadOutDTLS: make(chan *proto.Payload, 256),
 		DSess: &DtlsSession{
 			CloseChan: make(chan struct{}),
@@ -196,14 +217,12 @@ func (cSess *ConnSession) Close() {
 		if cSess.DtlsConnected.Load() {
 			cSess.DSess.Close()
 		}
-		close(cSess.CloseChan)
-		Sess.CSess = nil
-
-		select {
-		case <-Sess.CloseChan:
-		default:
-			close(Sess.CloseChan)
+		// Finish session bookkeeping before the watcher can start a new tunnel.
+		if owner := cSess.Sess; owner != nil && owner.CSess == cSess {
+			owner.CSess = nil
+			close(owner.CloseChan)
 		}
+		close(cSess.CloseChan)
 	})
 }
 

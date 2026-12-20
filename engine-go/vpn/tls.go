@@ -3,7 +3,6 @@ package vpn
 import (
 	"bufio"
 	"encoding/binary"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -45,14 +44,14 @@ func TlsChannel(conn net.Conn, bufR *bufio.Reader, cSess *session.ConnSession, r
 			case <-cSess.CloseChan:
 				return
 			default:
-				cSess.SetCloseReason(fmt.Sprintf("CSTP read header error: %v", err))
+				cSess.SetTransportError("CSTP read header error", err)
 				base.Info("TLS CSTP read header error:", err)
 				return
 			}
 		}
 
 		if header[0] != 0x53 || header[1] != 0x54 || header[2] != 0x46 || header[3] != 0x01 {
-			base.Warn("Invalid CSTP header magic:", header[:4])
+			base.Warn("Invalid CSTP header magic")
 			continue
 		}
 
@@ -74,7 +73,7 @@ func TlsChannel(conn net.Conn, bufR *bufio.Reader, cSess *session.ConnSession, r
 				case <-cSess.CloseChan:
 					return
 				default:
-					cSess.SetCloseReason(fmt.Sprintf("CSTP read payload error: %v", err))
+					cSess.SetTransportError("CSTP read payload error", err)
 					base.Error("TLS CSTP read payload error:", err)
 					return
 				}
@@ -176,7 +175,7 @@ func PayloadOutTLSToServer(conn net.Conn, cSess *session.ConnSession) {
 		PutPayloadBuffer(pl)
 
 		if err != nil {
-			cSess.SetCloseReason(fmt.Sprintf("CSTP TLS write error: %v", err))
+			cSess.SetTransportError("CSTP TLS write error", err)
 			base.Error("TLS write error:", err)
 			return
 		}
