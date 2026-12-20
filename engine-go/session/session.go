@@ -64,6 +64,22 @@ type ConnSession struct {
 
 	ResetTLSReadDead  atomic.Bool
 	ResetDTLSReadDead atomic.Bool
+
+	closeReason atomic.Value // string (first non-empty reason wins)
+}
+
+// SetCloseReason records the first reason why this session terminated.
+func (cSess *ConnSession) SetCloseReason(reason string) {
+	if reason == "" {
+		return
+	}
+	cSess.closeReason.CompareAndSwap(nil, reason)
+}
+
+// CloseReason returns the recorded termination reason, if any.
+func (cSess *ConnSession) CloseReason() string {
+	v, _ := cSess.closeReason.Load().(string)
+	return v
 }
 
 type DtlsSession struct {

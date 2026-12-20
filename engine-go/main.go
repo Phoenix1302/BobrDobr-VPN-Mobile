@@ -873,13 +873,32 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 				_ = auth.Conn.Close()
 				auth.Conn = nil
 			}
+			reason := sess.CloseReason()
 			shim := activeWsShim
 			activeWsShim = nil
+			shimErr := ""
+			shimStats := ""
 			if shim != nil {
+				// Briefly let wsshim record its close/read error before reporting.
+				for i := 0; i < 6 && shim.LastError() == ""; i++ {
+					time.Sleep(15 * time.Millisecond)
+				}
+				shimErr = shim.LastError()
+				shimStats = shim.LastStats()
 				go func(s *wsshim.Shim) { _ = s.Close() }(shim)
 			}
-			base.Info("AnyConnect server closed connection")
-			reportStatus(C.STATUS_DISCONNECTED, "Server closed connection")
+			msg := "Server closed connection"
+			if reason != "" {
+				msg += " | " + reason
+			}
+			if shimErr != "" {
+				msg += " | " + shimErr
+			}
+			if shimStats != "" {
+				msg += " | " + shimStats
+			}
+			base.Info("AnyConnect disconnect:", msg)
+			reportStatus(C.STATUS_DISCONNECTED, msg)
 		}
 	}(cSess, tunFile)
 

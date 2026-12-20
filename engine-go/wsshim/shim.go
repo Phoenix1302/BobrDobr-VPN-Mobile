@@ -36,6 +36,11 @@ const (
 	DefaultCoalesceWindow = 5 * time.Millisecond
 	// DefaultMinWriteGap enforces >= 8 ms spacing between consecutive WS frames in yc-apigw mode.
 	DefaultMinWriteGap = 8 * time.Millisecond
+
+	// Bounded RX reorder buffer limits (mirrors server ocserv-ws-bridge bounds).
+	DefaultMaxRxReorderChunks = 32
+	DefaultMaxRxReorderBytes  = 128 * 1024
+	DefaultMaxRxLookahead     = 128 * 1024
 )
 
 // Envelope represents the JSON message format used in yc-apigw mode.
@@ -72,11 +77,12 @@ type Shim struct {
 	cancel     context.CancelFunc
 	resolvedIP atomic.Value // string
 
-	mu       sync.Mutex
-	closed   bool
-	sessions map[*wsSession]struct{}
-	wg       sync.WaitGroup
-	lastErr  atomic.Value // string
+	mu        sync.Mutex
+	closed    bool
+	sessions  map[*wsSession]struct{}
+	wg        sync.WaitGroup
+	lastErr   atomic.Value // string
+	lastStats atomic.Value // string
 }
 
 // Start validates configuration, opens a local loopback listener on 127.0.0.1:<free_port>,
@@ -172,6 +178,18 @@ func (s *Shim) setLastError(msg string) {
 	}
 }
 
+// LastStats returns the most recent tx/rx/seq/ack snapshot from the shim session.
+func (s *Shim) LastStats() string {
+	v, _ := s.lastStats.Load().(string)
+	return v
+}
+
+func (s *Shim) setLastStats(msg string) {
+	if msg != "" {
+		s.lastStats.Store(msg)
+	}
+}
+
 // Close shuts down the listener and terminates all active WebSocket bridge sessions cleanly.
 func (s *Shim) Close() error {
 	s.mu.Lock()
@@ -256,8 +274,14 @@ type wsSession struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	txSeq atomic.Uint64
-	rxAck atomic.Uint64
+	txSeq      atomic.Uint64
+	rxAck      atomic.Uint64 // strictly contiguous bytes delivered to local TCP
+	rxOooCount atomic.Uint64
+	rxDupCount atomic.Uint64
+
+	rxMu           sync.Mutex // serializes RX seq tracking, reorder buffer, and local TCP writes
+	rxPending      map[uint64][]byte
+	rxPendingBytes int
 
 	connMu      sync.Mutex
 	conn        *wsConn
@@ -280,6 +304,7 @@ func newWsSession(shim *Shim, tcpConn net.Conn, sid string) *wsSession {
 		sid:         sid,
 		ctx:         ctx,
 		cancel:      cancel,
+		rxPending:   make(map[uint64][]byte),
 		connReadyCh: make(chan struct{}),
 		rotateCh:    make(chan struct{}, 1),
 		reconnCh:    make(chan uint64, 1),
@@ -387,8 +412,19 @@ func (sess *wsSession) run() {
 
 	<-sess.ctx.Done()
 	wg.Wait()
-	sess.shim.log("INFO", fmt.Sprintf("WS shim session ended (tx_bytes=%d, rx_bytes=%d, seq=%d, ack=%d)",
-		sess.txSeq.Load(), sess.rxAck.Load(), sess.txSeq.Load(), sess.rxAck.Load()))
+	statsStr := sess.formatStats()
+	sess.shim.setLastStats(statsStr)
+	sess.shim.log("INFO", "WS shim session ended ("+statsStr+")")
+}
+
+func (sess *wsSession) formatStats() string {
+	sess.rxMu.Lock()
+	pendingChunks := len(sess.rxPending)
+	pendingBytes := sess.rxPendingBytes
+	sess.rxMu.Unlock()
+	return fmt.Sprintf("tx_bytes=%d, rx_bytes=%d, seq=%d, ack=%d, ooo=%d, dup=%d, pending_chunks=%d, pending_bytes=%d",
+		sess.txSeq.Load(), sess.rxAck.Load(), sess.txSeq.Load(), sess.rxAck.Load(),
+		sess.rxOooCount.Load(), sess.rxDupCount.Load(), pendingChunks, pendingBytes)
 }
 
 func (sess *wsSession) lifecycleLoop() {
@@ -556,7 +592,11 @@ func (sess *wsSession) readLoop(c *wsConn, gen uint64) {
 		}
 
 		if sess.shim.cfg.Mode == ModeRawWS && opcode == opBinary {
-			if err := sess.writeAllTCP(payload); err != nil {
+			sess.rxMu.Lock()
+			err := sess.writeAllTCP(payload)
+			sess.rxMu.Unlock()
+			if err != nil {
+				sess.shim.setLastError(fmt.Sprintf("WS shim local TCP write error: %v", err))
 				sess.close()
 				return
 			}
@@ -583,16 +623,15 @@ func (sess *wsSession) readLoop(c *wsConn, gen uint64) {
 				sess.shim.log("WARN", "WS shim failed to decode base64 payload")
 				continue
 			}
-			if err := sess.writeAllTCP(raw); err != nil {
+			if len(raw) == 0 {
+				continue
+			}
+			if err := sess.handleRxData(env.Seq, raw); err != nil {
+				sess.shim.setLastError(err.Error())
+				sess.shim.log("ERROR", err.Error())
 				sess.close()
 				return
 			}
-			// Update ack strictly after bytes are written to local TCP socket.
-			nextAck := sess.rxAck.Load() + uint64(len(raw))
-			if env.Seq+uint64(len(raw)) > nextAck {
-				nextAck = env.Seq + uint64(len(raw))
-			}
-			sess.rxAck.Store(nextAck)
 
 		case "ping":
 			_ = sess.sendControlEnvelope("pong", 0)
@@ -607,11 +646,130 @@ func (sess *wsSession) readLoop(c *wsConn, gen uint64) {
 			}
 
 		case "close":
-			sess.shim.log("INFO", fmt.Sprintf("WS shim received close envelope (code=%d)", env.Code))
+			msg := fmt.Sprintf("WS shim received close envelope (code=%d)", env.Code)
+			sess.shim.setLastError(msg)
+			sess.shim.log("INFO", msg)
 			sess.close()
 			return
 		}
 	}
+}
+
+func (sess *wsSession) handleRxData(seq uint64, raw []byte) error {
+	sess.rxMu.Lock()
+	defer sess.rxMu.Unlock()
+
+	expected := sess.rxAck.Load()
+	n := uint64(len(raw))
+	end := seq + n
+	if end < seq {
+		return fmt.Errorf("WS shim RX seq overflow: seq=%d len=%d", seq, len(raw))
+	}
+
+	// Duplicate chunk completely behind expected offset.
+	if end <= expected {
+		dups := sess.rxDupCount.Add(1)
+		if dups <= 5 || dups%50 == 0 {
+			sess.shim.log("WARN", fmt.Sprintf("WS shim RX duplicate dropped (seq=%d, end=%d, expected=%d, dups=%d)", seq, end, expected, dups))
+		}
+		return nil
+	}
+
+	// Partial overlap with already delivered bytes: trim prefix.
+	if seq < expected {
+		trim := expected - seq
+		raw = raw[trim:]
+		seq = expected
+		dups := sess.rxDupCount.Add(1)
+		if dups <= 5 || dups%50 == 0 {
+			sess.shim.log("WARN", fmt.Sprintf("WS shim RX partial overlap trimmed (trimmed=%d, expected=%d, dups=%d)", trim, expected, dups))
+		}
+	}
+
+	// Out-of-order future chunk: store in bounded reorder buffer until gap closes.
+	if seq > expected {
+		gap := seq - expected
+		if gap > DefaultMaxRxLookahead {
+			return fmt.Errorf("WS shim RX gap exceeded lookahead (seq=%d, expected=%d, gap=%d, max=%d)",
+				seq, expected, gap, DefaultMaxRxLookahead)
+		}
+		if existing, exists := sess.rxPending[seq]; exists {
+			if len(existing) >= len(raw) {
+				sess.rxDupCount.Add(1)
+				return nil
+			}
+			// Replace shorter chunk at the same offset with the longer one.
+			delta := len(raw) - len(existing)
+			if sess.rxPendingBytes+delta > DefaultMaxRxReorderBytes {
+				return fmt.Errorf("WS shim RX reorder buffer overflow (bytes=%d, add=%d, max=%d, seq=%d, expected=%d)",
+					sess.rxPendingBytes, delta, DefaultMaxRxReorderBytes, seq, expected)
+			}
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			sess.rxPending[seq] = cp
+			sess.rxPendingBytes += delta
+		} else {
+			if len(sess.rxPending) >= DefaultMaxRxReorderChunks {
+				return fmt.Errorf("WS shim RX reorder buffer chunk limit exceeded (chunks=%d, max=%d, seq=%d, expected=%d)",
+					len(sess.rxPending), DefaultMaxRxReorderChunks, seq, expected)
+			}
+			if sess.rxPendingBytes+len(raw) > DefaultMaxRxReorderBytes {
+				return fmt.Errorf("WS shim RX reorder buffer byte limit exceeded (bytes=%d, add=%d, max=%d, seq=%d, expected=%d)",
+					sess.rxPendingBytes, len(raw), DefaultMaxRxReorderBytes, seq, expected)
+			}
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			sess.rxPending[seq] = cp
+			sess.rxPendingBytes += len(raw)
+		}
+		ooos := sess.rxOooCount.Add(1)
+		if ooos <= 5 || ooos%50 == 0 {
+			sess.shim.log("WARN", fmt.Sprintf("WS shim RX out-of-order buffered (seq=%d, expected=%d, len=%d, pending_chunks=%d, pending_bytes=%d)",
+				seq, expected, len(raw), len(sess.rxPending), sess.rxPendingBytes))
+		}
+		return nil
+	}
+
+	// Contiguous chunk (seq == expected): write to local TCP, advance ack strictly after write.
+	if err := sess.writeAllTCP(raw); err != nil {
+		return fmt.Errorf("WS shim local TCP write error: %w", err)
+	}
+	expected += uint64(len(raw))
+	sess.rxAck.Store(expected)
+
+	// Drain any contiguous (or overlapping) chunks now ready in the reorder buffer.
+	for len(sess.rxPending) > 0 {
+		found := false
+		var minSeq uint64
+		for k := range sess.rxPending {
+			if k <= expected && (!found || k < minSeq) {
+				minSeq = k
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		chunk := sess.rxPending[minSeq]
+		delete(sess.rxPending, minSeq)
+		sess.rxPendingBytes -= len(chunk)
+
+		cEnd := minSeq + uint64(len(chunk))
+		if cEnd <= expected {
+			sess.rxDupCount.Add(1)
+			continue
+		}
+		if minSeq < expected {
+			chunk = chunk[expected-minSeq:]
+			sess.rxDupCount.Add(1)
+		}
+		if err := sess.writeAllTCP(chunk); err != nil {
+			return fmt.Errorf("WS shim local TCP write error: %w", err)
+		}
+		expected += uint64(len(chunk))
+		sess.rxAck.Store(expected)
+	}
+	return nil
 }
 
 func (sess *wsSession) writeAllTCP(data []byte) error {
@@ -783,6 +941,12 @@ func (sess *wsSession) txLoop() {
 					timerArmed = false
 				}
 				_ = flush()
+				sess.shim.setLastStats(sess.formatStats())
+				if errors.Is(res.err, io.EOF) {
+					sess.shim.setLastError("WS shim local TCP EOF from OpenConnect")
+				} else if !sess.shuttingDown.Load() && sess.ctx.Err() == nil {
+					sess.shim.setLastError(fmt.Sprintf("WS shim local TCP read error: %v", res.err))
+				}
 				if errors.Is(res.err, io.EOF) || sess.shuttingDown.Load() || sess.ctx.Err() != nil {
 					_ = sess.sendControlEnvelope("close", 1000)
 				}

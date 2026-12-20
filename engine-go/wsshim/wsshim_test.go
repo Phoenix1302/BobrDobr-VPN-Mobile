@@ -591,3 +591,168 @@ func TestFragmentedMessageOver32KB(t *testing.T) {
 		t.Fatalf("40KB fragmented payload mismatch")
 	}
 }
+
+func TestRxReorderAndDedup(t *testing.T) {
+	// Distinct chunks so any duplication, drop, or misordering is caught immediately.
+	c0 := []byte("0000-AAAA-") // [0, 10)
+	c1 := []byte("1111-BBBB-") // [10, 20)
+	c2 := []byte("2222-CCCC-") // [20, 30)
+	c3 := []byte("3333-DDDD!") // [30, 40)
+	expected := bytes.Join([][]byte{c0, c1, c2, c3}, nil)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := serverUpgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		sid := r.URL.Query().Get("sid")
+		sendData := func(seq uint64, data []byte) {
+			env := Envelope{
+				Type: "data",
+				SID:  sid,
+				Seq:  seq,
+				Data: base64.StdEncoding.EncodeToString(data),
+			}
+			raw, _ := json.Marshal(env)
+			_ = serverWriteFrame(rw, true, opText, raw)
+			_ = rw.Flush()
+		}
+
+		// Deliver out-of-order, duplicated, and partially overlapping chunks.
+		sendData(20, c2)                           // OOO future chunk
+		sendData(30, c3)                           // OOO future chunk
+		sendData(20, c2)                           // duplicate of buffered chunk
+		sendData(0, c0)                            // contiguous start
+		sendData(0, c0)                            // full duplicate behind expected
+		sendData(5, append(c0[5:], c1...))         // partial overlap [5, 20) -> drains c1, c2, c3!
+		sendData(15, c1[5:])                       // duplicate completely behind expected
+
+		for {
+			op, _, err := serverReadMaskedFrame(rw)
+			if err != nil || op == opClose {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var logMu sync.Mutex
+	var logs []string
+	shim, err := Start(ctx, Config{
+		WSURL:          wsURL,
+		AuthSecret:     testSecret,
+		Mode:           ModeYcApigw,
+		PingInterval:   10 * time.Second,
+		ReconnectGrace: 5 * time.Second,
+		TLSConfig:      &tls.Config{InsecureSkipVerify: true},
+		LogFn: func(level, msg string) {
+			logMu.Lock()
+			logs = append(logs, level+":"+msg)
+			logMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("shim Start failed: %v", err)
+	}
+	defer shim.Close()
+
+	localConn, err := net.Dial("tcp", shim.Addr())
+	if err != nil {
+		t.Fatalf("local TCP dial failed: %v", err)
+	}
+	defer localConn.Close()
+
+	_ = localConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got := make([]byte, len(expected))
+	if _, err := io.ReadFull(localConn, got); err != nil {
+		t.Fatalf("failed reading reordered payload: %v", err)
+	}
+	if !bytes.Equal(got, expected) {
+		t.Fatalf("reordered payload mismatch: got %q want %q", got, expected)
+	}
+
+	// Ensure trailing duplicate is dropped and does not leak extra bytes onto TCP.
+	_ = localConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	extra := make([]byte, 16)
+	if n, err := localConn.Read(extra); n > 0 {
+		t.Fatalf("unexpected trailing duplicate bytes on TCP: %q (err=%v)", extra[:n], err)
+	}
+
+	_ = localConn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && shim.LastStats() == "" {
+		time.Sleep(15 * time.Millisecond)
+	}
+	stats := shim.LastStats()
+	if !strings.Contains(stats, "rx_bytes=40") || !strings.Contains(stats, "pending_chunks=0") || !strings.Contains(stats, "pending_bytes=0") {
+		t.Fatalf("unexpected stats after reorder/dedup: %q", stats)
+	}
+	if strings.Contains(stats, "ooo=0") || strings.Contains(stats, "dup=0") {
+		t.Fatalf("expected non-zero ooo and dup counters in stats: %q", stats)
+	}
+}
+
+func TestRxReorderBoundsExceeded(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := serverUpgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		env := Envelope{
+			Type: "data",
+			SID:  r.URL.Query().Get("sid"),
+			Seq:  DefaultMaxRxLookahead + 1024,
+			Data: base64.StdEncoding.EncodeToString([]byte("too-far-ahead")),
+		}
+		raw, _ := json.Marshal(env)
+		_ = serverWriteFrame(rw, true, opText, raw)
+		_ = rw.Flush()
+		time.Sleep(500 * time.Millisecond)
+	}))
+	defer srv.Close()
+
+	wsURL := "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	shim, err := Start(ctx, Config{
+		WSURL:          wsURL,
+		AuthSecret:     testSecret,
+		Mode:           ModeYcApigw,
+		PingInterval:   10 * time.Second,
+		ReconnectGrace: 5 * time.Second,
+		TLSConfig:      &tls.Config{InsecureSkipVerify: true},
+	})
+	if err != nil {
+		t.Fatalf("shim Start failed: %v", err)
+	}
+	defer shim.Close()
+
+	localConn, err := net.Dial("tcp", shim.Addr())
+	if err != nil {
+		t.Fatalf("local TCP dial failed: %v", err)
+	}
+	defer localConn.Close()
+
+	_ = localConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 32)
+	n, _ := localConn.Read(buf)
+	if n != 0 {
+		t.Fatalf("expected 0 bytes forwarded on lookahead overflow, got %d", n)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(shim.LastError(), "lookahead") {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(shim.LastError(), "lookahead") {
+		t.Fatalf("expected lookahead error in LastError, got %q", shim.LastError())
+	}
+}
