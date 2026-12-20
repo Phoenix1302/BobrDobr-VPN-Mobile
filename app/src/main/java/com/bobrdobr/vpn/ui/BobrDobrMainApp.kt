@@ -191,41 +191,37 @@ fun BobrDobrMainApp(
             }
 
             // Auto Bypass Offer Dialog (available on any tab)
-            if (bypassOfferReason != null) {
-                val message = when (bypassOfferReason) {
+            bypassOfferReason?.let { reason ->
+                val message = when (reason) {
                     BypassOfferReason.PRECHECK ->
-                        "Прямое подключение к серверу сейчас недоступно, но сеть работает с ограничениями. Переключиться на режим обхода?"
+                        "Сервер может быть недоступен напрямую в этой сети."
                     BypassOfferReason.AFTER_FAILURE ->
-                        "Не удалось подключиться напрямую — похоже, в сети действуют ограничения. Переключиться на режим обхода?"
-                    null -> ""
+                        "Не удалось подключиться к серверу напрямую."
                 }
-                val dismissLabel = if (bypassOfferReason == BypassOfferReason.PRECHECK) "Попробовать обычно" else "Отмена"
+                val dismissLabel = if (reason == BypassOfferReason.PRECHECK) "Напрямую" else "Отмена"
+                val onDecline: () -> Unit = {
+                    viewModel.declineBypassOffer(context) { intent ->
+                        bypassVpnPrepareLauncher.launch(intent)
+                    }
+                }
 
                 AlertDialog(
-                    onDismissRequest = {
-                        viewModel.declineBypassOffer(context) { intent ->
-                            bypassVpnPrepareLauncher.launch(intent)
-                        }
-                    },
+                    onDismissRequest = onDecline,
+                    shape = RoundedCornerShape(20.dp),
                     containerColor = BackgroundCard,
                     titleContentColor = TextPrimary,
                     textContentColor = TextSecondary,
                     title = {
                         Text(
-                            text = "Обнаружены ограничения сети",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.Bold,
-                                color = TextPrimary
-                            )
+                            text = "Подключиться через обход?",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
                         )
                     },
                     text = {
                         Text(
                             text = message,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                color = TextSecondary,
-                                lineHeight = 20.sp
-                            )
+                            style = MaterialTheme.typography.bodyMedium
                         )
                     },
                     confirmButton = {
@@ -242,19 +238,13 @@ fun BobrDobrMainApp(
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Text(
-                                text = "Переключиться",
-                                fontWeight = FontWeight.Bold
+                                text = "Через обход",
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     },
                     dismissButton = {
-                        TextButton(
-                            onClick = {
-                                viewModel.declineBypassOffer(context) { intent ->
-                                    bypassVpnPrepareLauncher.launch(intent)
-                                }
-                            }
-                        ) {
+                        TextButton(onClick = onDecline) {
                             Text(
                                 text = dismissLabel,
                                 color = TextSecondary
