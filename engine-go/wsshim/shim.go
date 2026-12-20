@@ -31,6 +31,11 @@ const (
 	DefaultReconnectGrace = 60 * time.Second
 	// DefaultClientRotateAfter proactively rotates before YC's 60-minute max connection TTL.
 	DefaultClientRotateAfter = 52 * time.Minute
+
+	// DefaultCoalesceWindow batches small outbound TCP writes in yc-apigw mode (~5 ms).
+	DefaultCoalesceWindow = 5 * time.Millisecond
+	// DefaultMinWriteGap enforces >= 8 ms spacing between consecutive WS frames in yc-apigw mode.
+	DefaultMinWriteGap = 8 * time.Millisecond
 )
 
 // Envelope represents the JSON message format used in yc-apigw mode.
@@ -71,6 +76,7 @@ type Shim struct {
 	closed   bool
 	sessions map[*wsSession]struct{}
 	wg       sync.WaitGroup
+	lastErr  atomic.Value // string
 }
 
 // Start validates configuration, opens a local loopback listener on 127.0.0.1:<free_port>,
@@ -152,6 +158,18 @@ func (s *Shim) UpdateResolvedIP(ip string) {
 func (s *Shim) getResolvedIP() string {
 	v, _ := s.resolvedIP.Load().(string)
 	return v
+}
+
+// LastError returns the most recent error reported by any WS shim session (redacted, no secrets).
+func (s *Shim) LastError() string {
+	v, _ := s.lastErr.Load().(string)
+	return v
+}
+
+func (s *Shim) setLastError(msg string) {
+	if msg != "" {
+		s.lastErr.Store(msg)
+	}
 }
 
 // Close shuts down the listener and terminates all active WebSocket bridge sessions cleanly.
@@ -291,6 +309,10 @@ func (sess *wsSession) dialOnce(includeAck bool) (*wsConn, error) {
 		return nil, err
 	}
 	rawURL := BuildConnectURL(sess.shim.baseURL, sess.sid, token, includeAck, ack)
+	var minGap time.Duration
+	if sess.shim.cfg.Mode == ModeYcApigw {
+		minGap = DefaultMinWriteGap
+	}
 	return dialWS(sess.ctx, DialOptions{
 		TargetURL:          sess.shim.baseURL,
 		RawURL:             rawURL,
@@ -298,6 +320,7 @@ func (sess *wsSession) dialOnce(includeAck bool) (*wsConn, error) {
 		ProtectFn:          sess.shim.cfg.ProtectFn,
 		InsecureSkipVerify: sess.shim.cfg.InsecureSkipVerify,
 		TLSConfig:          sess.shim.cfg.TLSConfig,
+		MinWriteGap:        minGap,
 	})
 }
 
@@ -336,11 +359,14 @@ func (sess *wsSession) run() {
 
 	initial, err := sess.dialOnce(false)
 	if err != nil {
-		sess.shim.log("ERROR", fmt.Sprintf("WS shim initial connect failed: %v", err))
+		errMsg := fmt.Sprintf("WS shim initial connect failed: %v", err)
+		sess.shim.setLastError(errMsg)
+		sess.shim.log("ERROR", errMsg)
 		return
 	}
 	_, gen := sess.installConn(initial)
-	sess.shim.log("INFO", fmt.Sprintf("WS shim session established (mode=%s)", sess.shim.cfg.Mode))
+	sess.shim.log("INFO", fmt.Sprintf("WS shim session established (HTTP 101, %s, alpn=%s, mode=%s)",
+		initial.tlsVersion, initial.alpn, sess.shim.cfg.Mode))
 
 	var wg sync.WaitGroup
 	wg.Add(3)
@@ -361,6 +387,8 @@ func (sess *wsSession) run() {
 
 	<-sess.ctx.Done()
 	wg.Wait()
+	sess.shim.log("INFO", fmt.Sprintf("WS shim session ended (tx_bytes=%d, rx_bytes=%d, seq=%d, ack=%d)",
+		sess.txSeq.Load(), sess.rxAck.Load(), sess.txSeq.Load(), sess.rxAck.Load()))
 }
 
 func (sess *wsSession) lifecycleLoop() {
@@ -375,7 +403,9 @@ func (sess *wsSession) lifecycleLoop() {
 		case <-rotateTimer.C:
 			sess.shim.log("INFO", "WS shim starting proactive TTL rotation")
 			if err := sess.performRotate(); err != nil {
-				sess.shim.log("WARN", fmt.Sprintf("WS shim proactive rotation failed: %v", err))
+				errMsg := fmt.Sprintf("WS shim proactive rotation failed: %v", err)
+				sess.shim.setLastError(errMsg)
+				sess.shim.log("WARN", errMsg)
 				_, gen, _ := sess.getConn()
 				sess.triggerReconnect(gen)
 			}
@@ -384,7 +414,9 @@ func (sess *wsSession) lifecycleLoop() {
 		case <-sess.rotateCh:
 			sess.shim.log("INFO", "WS shim performing server-requested soft rotation")
 			if err := sess.performRotate(); err != nil {
-				sess.shim.log("WARN", fmt.Sprintf("WS shim soft rotation failed: %v", err))
+				errMsg := fmt.Sprintf("WS shim soft rotation failed: %v", err)
+				sess.shim.setLastError(errMsg)
+				sess.shim.log("WARN", errMsg)
 				_, gen, _ := sess.getConn()
 				sess.triggerReconnect(gen)
 			}
@@ -466,10 +498,14 @@ func (sess *wsSession) performReconnect() bool {
 
 		var hsErr *HandshakeError
 		if errors.As(err, &hsErr) && hsErr.StatusCode == 403 {
-			sess.shim.log("ERROR", "WS shim reconnect rejected with HTTP 403; aborting session")
+			errMsg := fmt.Sprintf("WS shim reconnect rejected with HTTP 403: %v", err)
+			sess.shim.setLastError(errMsg)
+			sess.shim.log("ERROR", errMsg)
 			return false
 		}
-		sess.shim.log("WARN", fmt.Sprintf("WS shim reconnect attempt failed: %v", err))
+		errMsg := fmt.Sprintf("WS shim reconnect attempt failed: %v", err)
+		sess.shim.setLastError(errMsg)
+		sess.shim.log("WARN", errMsg)
 
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -509,7 +545,9 @@ func (sess *wsSession) readLoop(c *wsConn, gen uint64) {
 			if curGen != gen || sess.shuttingDown.Load() || sess.ctx.Err() != nil {
 				return
 			}
-			sess.shim.log("WARN", fmt.Sprintf("WS shim read error: %v", err))
+			errMsg := fmt.Sprintf("WS shim read error: %v", err)
+			sess.shim.setLastError(errMsg)
+			sess.shim.log("WARN", errMsg)
 			if old := sess.clearConnIfGen(gen); old != nil {
 				_ = old.Close()
 			}
@@ -593,25 +631,164 @@ func (sess *wsSession) writeAllTCP(data []byte) error {
 }
 
 func (sess *wsSession) txLoop() {
-	buf := make([]byte, MaxRawChunkSize)
-	for sess.ctx.Err() == nil {
-		n, err := sess.tcpConn.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			seq := sess.txSeq.Load()
-			sess.txSeq.Store(seq + uint64(n))
-
-			if !sess.sendDataWithRetry(seq, chunk) {
+	if sess.shim.cfg.Mode != ModeYcApigw {
+		buf := make([]byte, 32768)
+		for sess.ctx.Err() == nil {
+			n, err := sess.tcpConn.Read(buf)
+			if n > 0 {
+				seq := sess.txSeq.Load()
+				sess.txSeq.Store(seq + uint64(n))
+				if !sess.sendDataWithRetry(seq, buf[:n]) {
+					sess.close()
+					return
+				}
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) || sess.shuttingDown.Load() || sess.ctx.Err() != nil {
+					_ = sess.sendControlEnvelope("close", 1000)
+				}
 				sess.close()
 				return
 			}
 		}
-		if err != nil {
-			if errors.Is(err, io.EOF) || sess.shuttingDown.Load() || sess.ctx.Err() != nil {
-				_ = sess.sendControlEnvelope("close", 1000)
+		return
+	}
+
+	// yc-apigw mode: coalesce small outbound TCP chunks in a ~5 ms window up to MaxRawChunkSize (24,576 B).
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	readCh := make(chan readResult, 8)
+	go func() {
+		defer close(readCh)
+		for sess.ctx.Err() == nil {
+			buf := make([]byte, MaxRawChunkSize)
+			n, err := sess.tcpConn.Read(buf)
+			var data []byte
+			if n > 0 {
+				data = buf[:n]
 			}
-			sess.close()
+			select {
+			case readCh <- readResult{data: data, err: err}:
+			case <-sess.ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	pending := make([]byte, 0, MaxRawChunkSize)
+	timer := time.NewTimer(DefaultCoalesceWindow)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+	timerArmed := false
+
+	flush := func() bool {
+		if len(pending) == 0 {
+			return true
+		}
+		chunk := make([]byte, len(pending))
+		copy(chunk, pending)
+		pending = pending[:0]
+		seq := sess.txSeq.Load()
+		sess.txSeq.Store(seq + uint64(len(chunk)))
+		return sess.sendDataWithRetry(seq, chunk)
+	}
+
+	for sess.ctx.Err() == nil {
+		var timerCh <-chan time.Time
+		if timerArmed {
+			timerCh = timer.C
+		}
+
+		select {
+		case <-sess.ctx.Done():
 			return
+
+		case <-timerCh:
+			timerArmed = false
+			if !flush() {
+				sess.close()
+				return
+			}
+
+		case res, ok := <-readCh:
+			if !ok {
+				_ = flush()
+				sess.close()
+				return
+			}
+			rem := res.data
+			for len(rem) > 0 {
+				space := MaxRawChunkSize - len(pending)
+				if space <= 0 {
+					if timerArmed {
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timerArmed = false
+					}
+					if !flush() {
+						sess.close()
+						return
+					}
+					space = MaxRawChunkSize
+				}
+				take := len(rem)
+				if take > space {
+					take = space
+				}
+				pending = append(pending, rem[:take]...)
+				rem = rem[take:]
+
+				if len(pending) == MaxRawChunkSize {
+					if timerArmed {
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timerArmed = false
+					}
+					if !flush() {
+						sess.close()
+						return
+					}
+				} else if !timerArmed {
+					timer.Reset(DefaultCoalesceWindow)
+					timerArmed = true
+				}
+			}
+
+			if res.err != nil {
+				if timerArmed {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timerArmed = false
+				}
+				_ = flush()
+				if errors.Is(res.err, io.EOF) || sess.shuttingDown.Load() || sess.ctx.Err() != nil {
+					_ = sess.sendControlEnvelope("close", 1000)
+				}
+				sess.close()
+				return
+			}
 		}
 	}
 }

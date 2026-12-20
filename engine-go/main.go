@@ -654,6 +654,15 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 				default:
 					base.Info(msg)
 				}
+				// Forward redacted wsshim diagnostics into DebugLogger via status_callback while connecting.
+				if level == "ERROR" || level == "WARN" || level == "INFO" {
+					tunnelMu.Lock()
+					st := engineState
+					tunnelMu.Unlock()
+					if st == engineStateConnecting {
+						reportStatus(C.STATUS_CONNECTING, "[wsshim]["+level+"] "+msg)
+					}
+				}
 			},
 		})
 		if err != nil {
@@ -682,7 +691,22 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 	// Step 1: AnyConnect XML Authentication Handshake
 	if err := auth.InitAuth(protectSocket); err != nil {
 		base.Error("InitAuth failed:", err)
-		reportStatus(C.STATUS_ERROR, fmt.Sprintf("Authentication handshake failed: %v", err))
+		errMsg := fmt.Sprintf("Authentication handshake failed: %v", err)
+		if wsBypass {
+			tunnelMu.Lock()
+			shim := activeWsShim
+			tunnelMu.Unlock()
+			if shim != nil {
+				// Allow the shim accept goroutine to record its dialOnce error before returning.
+				for i := 0; i < 10 && shim.LastError() == ""; i++ {
+					time.Sleep(15 * time.Millisecond)
+				}
+				if last := shim.LastError(); last != "" {
+					errMsg += " | " + last
+				}
+			}
+		}
+		reportStatus(C.STATUS_ERROR, errMsg)
 		return failConnect(C.ENGINE_ERR_HANDSHAKE)
 	}
 

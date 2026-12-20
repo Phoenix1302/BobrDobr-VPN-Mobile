@@ -401,3 +401,188 @@ func TestHandshake403Rejected(t *testing.T) {
 		t.Fatalf("token/secret leaked in error: %v", err)
 	}
 }
+
+func TestCoalescingAndWritePacing(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		frameTimes []time.Time
+		dataSizes  []int
+		totalBytes atomic.Int64
+	)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := serverUpgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		for {
+			op, payload, err := serverReadMaskedFrame(rw)
+			if err != nil {
+				return
+			}
+			if op == opText {
+				var env Envelope
+				if err := json.Unmarshal(payload, &env); err == nil && env.Type == "data" {
+					raw, err := base64.StdEncoding.DecodeString(env.Data)
+					if err == nil {
+						mu.Lock()
+						frameTimes = append(frameTimes, time.Now())
+						dataSizes = append(dataSizes, len(raw))
+						mu.Unlock()
+						totalBytes.Add(int64(len(raw)))
+					}
+				}
+			}
+			if op == opClose {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	shim, err := Start(ctx, Config{
+		WSURL:          wsURL,
+		AuthSecret:     testSecret,
+		Mode:           ModeYcApigw,
+		PingInterval:   10 * time.Second,
+		ReconnectGrace: 5 * time.Second,
+		TLSConfig:      &tls.Config{InsecureSkipVerify: true},
+	})
+	if err != nil {
+		t.Fatalf("shim Start failed: %v", err)
+	}
+	defer shim.Close()
+
+	localConn, err := net.Dial("tcp", shim.Addr())
+	if err != nil {
+		t.Fatalf("local TCP dial failed: %v", err)
+	}
+	defer localConn.Close()
+
+	// Send 10 tiny writes rapidly (total 1,000 bytes) -> should coalesce into far fewer than 10 frames.
+	for i := 0; i < 10; i++ {
+		if _, err := localConn.Write(bytes.Repeat([]byte{byte('a' + i)}, 100)); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+	}
+	// Also send 50,000 bytes to force multiple consecutive full chunks and verify >= 8ms spacing.
+	if _, err := localConn.Write(bytes.Repeat([]byte("X"), 50000)); err != nil {
+		t.Fatalf("large write failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && totalBytes.Load() < 51000 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if totalBytes.Load() != 51000 {
+		t.Fatalf("expected 51000 bytes received, got %d", totalBytes.Load())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dataSizes) >= 10 {
+		t.Fatalf("expected coalescing to reduce frame count below 10+3, got %d frames: %v", len(dataSizes), dataSizes)
+	}
+	for _, sz := range dataSizes {
+		if sz <= 0 || sz > MaxRawChunkSize {
+			t.Fatalf("chunk size out of bounds: %d", sz)
+		}
+	}
+	for i := 1; i < len(frameTimes); i++ {
+		gap := frameTimes[i].Sub(frameTimes[i-1])
+		// Allow slight OS scheduler jitter while verifying pacing is active.
+		if gap < 6*time.Millisecond {
+			t.Fatalf("consecutive WS frames sent too fast: frame %d->%d gap=%v", i-1, i, gap)
+		}
+	}
+}
+
+func TestFragmentedMessageOver32KB(t *testing.T) {
+	largePayload := bytes.Repeat([]byte("Z"), 40000)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := serverUpgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		env := Envelope{
+			Type: "data",
+			SID:  r.URL.Query().Get("sid"),
+			Seq:  0,
+			Ack:  0,
+			Data: base64.StdEncoding.EncodeToString(largePayload),
+		}
+		rawJSON, _ := json.Marshal(env)
+
+		// Slice into 4KB chunks (YC API GW behavior) with an interleaved PING.
+		const frag = 4092
+		first := true
+		for off := 0; off < len(rawJSON); off += frag {
+			end := off + frag
+			fin := false
+			if end >= len(rawJSON) {
+				end = len(rawJSON)
+				fin = true
+			}
+			op := opContinuation
+			if first {
+				op = opText
+				first = false
+			}
+			_ = serverWriteFrame(rw, fin, op, rawJSON[off:end])
+			if off == frag {
+				_ = serverWriteFrame(rw, true, opPing, []byte("mid-32k"))
+			}
+			_ = rw.Flush()
+		}
+
+		// Keep socket open until client reads everything.
+		for {
+			op, _, err := serverReadMaskedFrame(rw)
+			if err != nil || op == opClose {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	shim, err := Start(ctx, Config{
+		WSURL:          wsURL,
+		AuthSecret:     testSecret,
+		Mode:           ModeYcApigw,
+		PingInterval:   10 * time.Second,
+		ReconnectGrace: 5 * time.Second,
+		TLSConfig:      &tls.Config{InsecureSkipVerify: true},
+	})
+	if err != nil {
+		t.Fatalf("shim Start failed: %v", err)
+	}
+	defer shim.Close()
+
+	localConn, err := net.Dial("tcp", shim.Addr())
+	if err != nil {
+		t.Fatalf("local TCP dial failed: %v", err)
+	}
+	defer localConn.Close()
+
+	_ = localConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got := make([]byte, len(largePayload))
+	if _, err := io.ReadFull(localConn, got); err != nil {
+		t.Fatalf("failed reading 40KB fragmented payload: %v", err)
+	}
+	if !bytes.Equal(got, largePayload) {
+		t.Fatalf("40KB fragmented payload mismatch")
+	}
+}

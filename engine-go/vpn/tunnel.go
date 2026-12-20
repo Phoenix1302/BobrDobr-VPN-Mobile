@@ -45,10 +45,12 @@ func initTunnelParams() map[string]string {
 		headers["X-CSTP-Local-VPNAddress-IP4"] = auth.Prof.LocalIP
 	}
 
-	session.Sess.PreMasterSecret, _ = utils.MakeMasterSecret()
-	headers["X-DTLS-Master-Secret"] = hex.EncodeToString(session.Sess.PreMasterSecret)
-	headers["X-DTLS12-CipherSuite"] = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:AES128-GCM-SHA256"
-	base.Debug("CSTP init params: Cookie present=", sessionToken != "", ", length=", len(sessionToken))
+	if !base.Cfg.NoDTLS && !base.Cfg.WsBypass {
+		session.Sess.PreMasterSecret, _ = utils.MakeMasterSecret()
+		headers["X-DTLS-Master-Secret"] = hex.EncodeToString(session.Sess.PreMasterSecret)
+		headers["X-DTLS12-CipherSuite"] = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:AES128-GCM-SHA256"
+	}
+	base.Debug("CSTP init params: Cookie present=", sessionToken != "", ", length=", len(sessionToken), ", dtlsHeaders=", !base.Cfg.NoDTLS && !base.Cfg.WsBypass)
 	return headers
 }
 

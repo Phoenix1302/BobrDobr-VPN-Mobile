@@ -63,13 +63,18 @@ type DialOptions struct {
 	InsecureSkipVerify bool
 	TLSConfig          *tls.Config
 	HandshakeTimeout   time.Duration
+	MinWriteGap        time.Duration
 }
 
 type wsConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	wmu    sync.Mutex
-	closed bool
+	conn        net.Conn
+	br          *bufio.Reader
+	wmu         sync.Mutex
+	closed      bool
+	minWriteGap time.Duration
+	lastWriteAt time.Time
+	tlsVersion  string
+	alpn        string
 }
 
 func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
@@ -134,6 +139,8 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 	}
 
 	var transport net.Conn = tcpConn
+	tlsVer := "plain"
+	alpnProto := ""
 	if u.Scheme == "wss" {
 		var tlsCfg *tls.Config
 		if opts.TLSConfig != nil {
@@ -154,6 +161,16 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 			_ = tcpConn.Close()
 			return nil, fmt.Errorf("ws tls handshake with %s failed: %w", RedactURL(u), err)
 		}
+		cs := tlsConn.ConnectionState()
+		switch cs.Version {
+		case tls.VersionTLS13:
+			tlsVer = "TLSv1.3"
+		case tls.VersionTLS12:
+			tlsVer = "TLSv1.2"
+		default:
+			tlsVer = fmt.Sprintf("0x%x", cs.Version)
+		}
+		alpnProto = cs.NegotiatedProtocol
 		transport = tlsConn
 	}
 
@@ -206,7 +223,15 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 	_ = resp.Body.Close()
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
+		bodyPreview := ""
+		if resp.Body != nil {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+			bodyPreview = strings.TrimSpace(string(b))
+		}
 		_ = transport.Close()
+		if bodyPreview != "" {
+			return nil, &HandshakeError{StatusCode: resp.StatusCode, Status: fmt.Sprintf("%s (body=%q)", resp.Status, bodyPreview)}
+		}
 		return nil, &HandshakeError{StatusCode: resp.StatusCode, Status: resp.Status}
 	}
 
@@ -214,11 +239,11 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 	gotAccept := strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept"))
 	if gotAccept != expectedAccept {
 		_ = transport.Close()
-		return nil, errors.New("invalid Sec-WebSocket-Accept in upgrade response")
+		return nil, fmt.Errorf("invalid Sec-WebSocket-Accept in upgrade response (present=%t, len=%d)", gotAccept != "", len(gotAccept))
 	}
 
 	_ = transport.SetDeadline(time.Time{})
-	return &wsConn{conn: transport, br: br}, nil
+	return &wsConn{conn: transport, br: br, minWriteGap: opts.MinWriteGap, tlsVersion: tlsVer, alpn: alpnProto}, nil
 }
 
 func computeAcceptKey(clientKey string) string {
@@ -275,8 +300,15 @@ func (c *wsConn) WriteFrame(opcode byte, payload []byte) error {
 		frame[off+i] = payload[i] ^ mask[i&3]
 	}
 
+	if c.minWriteGap > 0 && opcode != opClose && !c.lastWriteAt.IsZero() {
+		if elapsed := time.Since(c.lastWriteAt); elapsed < c.minWriteGap {
+			time.Sleep(c.minWriteGap - elapsed)
+		}
+	}
+
 	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	_, err := c.conn.Write(frame)
+	c.lastWriteAt = time.Now()
 	return err
 }
 
