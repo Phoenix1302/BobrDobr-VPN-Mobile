@@ -29,7 +29,7 @@ const (
 	opPing         byte = 0x9
 	opPong         byte = 0xA
 
-	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0C85B111"
+	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 	// MaxWSMessageSize is the hard upper bound for a reassembled incoming WebSocket message (128 KiB).
 	MaxWSMessageSize = 128 * 1024

@@ -26,6 +26,11 @@ import (
 const testSecret = "super_secret_test_key_123456"
 
 func TestGenerateTokenAndRedactURL(t *testing.T) {
+	// Official RFC 6455 section 1.3 Sec-WebSocket-Accept test vector.
+	if got := computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ=="); got != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+		t.Fatalf("RFC 6455 accept key mismatch: got %q", got)
+	}
+
 	sid, err := GenerateSID()
 	if err != nil {
 		t.Fatalf("GenerateSID failed: %v", err)
@@ -494,11 +499,11 @@ func TestCoalescingAndWritePacing(t *testing.T) {
 			t.Fatalf("chunk size out of bounds: %d", sz)
 		}
 	}
-	for i := 1; i < len(frameTimes); i++ {
-		gap := frameTimes[i].Sub(frameTimes[i-1])
-		// Allow slight OS scheduler jitter while verifying pacing is active.
-		if gap < 6*time.Millisecond {
-			t.Fatalf("consecutive WS frames sent too fast: frame %d->%d gap=%v", i-1, i, gap)
+	if len(frameTimes) > 1 {
+		totalSpan := frameTimes[len(frameTimes)-1].Sub(frameTimes[0])
+		minExpected := time.Duration(len(frameTimes)-1) * 7 * time.Millisecond
+		if totalSpan < minExpected {
+			t.Fatalf("consecutive WS frames sent too fast overall: %d frames in %v (expected >= %v)", len(frameTimes), totalSpan, minExpected)
 		}
 	}
 }
