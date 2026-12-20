@@ -60,6 +60,7 @@ const (
 var (
 	tunnelMu            sync.Mutex
 	engineState         int = engineStateDisconnected
+	engineStateAtomic   atomic.Int32 // lock-free mirror for callbacks (e.g. wsshim LogFn)
 	isRunning           bool
 	connectCtx          context.Context
 	connectCancel       context.CancelFunc
@@ -82,6 +83,11 @@ var (
 	currentRxSpeedBps   uint64
 	currentTxSpeedBps   uint64
 )
+
+func setEngineStateLocked(st int) {
+	engineState = st
+	engineStateAtomic.Store(int32(st))
+}
 
 func protectSocket(socketFd int) bool {
 	cbMu.RLock()
@@ -492,7 +498,7 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 		return C.ENGINE_ERR_INVALID_ARG
 	}
 
-	engineState = engineStateConnecting
+	setEngineStateLocked(engineStateConnecting)
 	ctx, cancel := context.WithCancel(context.Background())
 	connectCtx = ctx
 	connectCancel = cancel
@@ -508,7 +514,7 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 		tunnelMu.Lock()
 		shim := activeWsShim
 		activeWsShim = nil
-		engineState = engineStateDisconnected
+		setEngineStateLocked(engineStateDisconnected)
 		connectCancel = nil
 		tunnelMu.Unlock()
 		if shim != nil {
@@ -655,11 +661,9 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 					base.Info(msg)
 				}
 				// Forward redacted wsshim diagnostics into DebugLogger via status_callback while connecting.
+				// Use lock-free engineStateAtomic to prevent AB-BA deadlock with stop_tunnel()/shim.Close().
 				if level == "ERROR" || level == "WARN" || level == "INFO" {
-					tunnelMu.Lock()
-					st := engineState
-					tunnelMu.Unlock()
-					if st == engineStateConnecting {
+					if engineStateAtomic.Load() == engineStateConnecting {
 						reportStatus(C.STATUS_CONNECTING, "[wsshim]["+level+"] "+msg)
 					}
 				}
@@ -843,7 +847,7 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 	activeTunFile = tunFile
 	activeCSess = cSess
 	isRunning = true
-	engineState = engineStateConnected
+	setEngineStateLocked(engineStateConnected)
 	nowMs := uint64(time.Now().UnixMilli())
 	lastHandshakeTimeMs.Store(nowMs)
 
@@ -863,7 +867,7 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 		defer tunnelMu.Unlock()
 		if activeCSess == sess && engineState == engineStateConnected {
 			isRunning = false
-			engineState = engineStateDisconnected
+			setEngineStateLocked(engineStateDisconnected)
 			activeCSess = nil
 			activeTunFile = nil
 			if f != nil {
@@ -913,58 +917,85 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 //export stop_tunnel
 func stop_tunnel() C.int {
 	tunnelMu.Lock()
-	defer tunnelMu.Unlock()
-
 	if engineState == engineStateDisconnected {
+		tunnelMu.Unlock()
 		return C.ENGINE_SUCCESS
 	}
 
 	if engineState == engineStateConnecting {
 		base.Info("Cancelling in-progress AnyConnect connection...")
-		if connectCancel != nil {
-			connectCancel()
-			connectCancel = nil
+		cancel := connectCancel
+		connectCancel = nil
+		shim := activeWsShim
+		activeWsShim = nil
+		setEngineStateLocked(engineStateDisconnecting)
+		tunnelMu.Unlock()
+
+		if cancel != nil {
+			cancel()
 		}
-		if activeWsShim != nil {
-			_ = activeWsShim.Close()
-			activeWsShim = nil
+		if shim != nil {
+			_ = shim.Close()
 		}
-		engineState = engineStateDisconnected
+
+		tunnelMu.Lock()
+		setEngineStateLocked(engineStateDisconnected)
+		tunnelMu.Unlock()
 		reportStatus(C.STATUS_DISCONNECTED, "Connection cancelled")
 		return C.ENGINE_SUCCESS
 	}
 
-	engineState = engineStateDisconnecting
+	if engineState == engineStateDisconnecting {
+		tunnelMu.Unlock()
+		return C.ENGINE_SUCCESS
+	}
+
+	setEngineStateLocked(engineStateDisconnecting)
+	cSess := activeCSess
+	activeCSess = nil
+	conn := auth.Conn
+	auth.Conn = nil
+	tunFile := activeTunFile
+	activeTunFile = nil
+	shim := activeWsShim
+	activeWsShim = nil
+	cancel := connectCancel
+	connectCancel = nil
+	tunnelMu.Unlock()
+
 	reportStatus(C.STATUS_DISCONNECTING, "Terminating AnyConnect tunnel...")
 	base.Info("Stopping Go AnyConnect VPN Engine (graceful disconnect)...")
 
-	// Trigger CSTP BYE packet and close session
-	if activeCSess != nil {
-		activeCSess.Sess.ActiveClose = true
-		if auth.Conn != nil {
-			activeCSess.SendBye(auth.Conn)
+	if cancel != nil {
+		cancel()
+	}
+
+	// Teardown outside tunnelMu to prevent deadlocks with callbacks or watcher goroutines.
+	if cSess != nil {
+		cSess.Sess.ActiveClose = true
+		if conn != nil {
+			cSess.SendBye(conn)
 		}
-		activeCSess.Close()
-		activeCSess = nil
+		cSess.Close()
 	}
 
-	if auth.Conn != nil {
-		_ = auth.Conn.Close()
-		auth.Conn = nil
+	if conn != nil {
+		_ = conn.Close()
 	}
 
-	if activeTunFile != nil {
-		_ = activeTunFile.Close()
-		activeTunFile = nil
+	if tunFile != nil {
+		_ = tunFile.Close()
 	}
 
-	if activeWsShim != nil {
-		_ = activeWsShim.Close()
-		activeWsShim = nil
+	if shim != nil {
+		_ = shim.Close()
 	}
 
+	tunnelMu.Lock()
 	isRunning = false
-	engineState = engineStateDisconnected
+	setEngineStateLocked(engineStateDisconnected)
+	tunnelMu.Unlock()
+
 	reportStatus(C.STATUS_DISCONNECTED, "Disconnected")
 	base.Info("Go AnyConnect VPN Engine stopped cleanly")
 

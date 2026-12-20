@@ -306,7 +306,11 @@ func (c *wsConn) WriteFrame(opcode byte, payload []byte) error {
 		}
 	}
 
-	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	writeTimeout := 15 * time.Second
+	if opcode == opClose {
+		writeTimeout = 500 * time.Millisecond
+	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, err := c.conn.Write(frame)
 	c.lastWriteAt = time.Now()
 	return err
