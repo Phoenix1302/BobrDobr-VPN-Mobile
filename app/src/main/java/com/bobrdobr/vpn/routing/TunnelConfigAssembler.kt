@@ -37,6 +37,7 @@ object TunnelConfigAssembler {
         fallbackDnsSelection: String = "Cloudflare",
         killSwitchEnabled: Boolean = false,
         wsBypassEnabled: Boolean = false,
+        autoBypassEnabled: Boolean = false,
         wsUrl: String = "",
         wsAuthSecret: String = "",
         wsMode: String = "yc-apigw",
@@ -126,23 +127,36 @@ object TunnelConfigAssembler {
         }
 
         var effectiveRawJson = baseConfig.rawConfigJson
-        var effectiveMtu = baseConfig.mtu
-        if (wsBypassEnabled && baseConfig.protocol == VpnProtocol.OPENCONNECT && wsUrl.isNotBlank() && wsAuthSecret.isNotBlank()) {
+        val directMtu = baseConfig.mtu
+        var effectiveMtu = directMtu
+        val canConfigureWsBypass = baseConfig.protocol == VpnProtocol.OPENCONNECT &&
+            wsUrl.isNotBlank() && wsAuthSecret.isNotBlank()
+        val effectiveAutoBypass = autoBypassEnabled && canConfigureWsBypass
+
+        if (canConfigureWsBypass && (wsBypassEnabled || effectiveAutoBypass)) {
             try {
                 val obj = if (effectiveRawJson.trim().startsWith("{")) {
                     org.json.JSONObject(effectiveRawJson)
                 } else {
                     org.json.JSONObject()
                 }
-                obj.put("ws_bypass", true)
+                obj.put("ws_bypass", wsBypassEnabled)
                 obj.put("ws_url", wsUrl)
                 obj.put("ws_auth_secret", wsAuthSecret)
                 obj.put("ws_mode", wsMode.ifBlank { "yc-apigw" })
                 obj.put("ws_ping_interval_sec", if (wsPingIntervalSec > 0) wsPingIntervalSec else 35)
-                obj.put("no_dtls", true)
+                obj.put("no_dtls", wsBypassEnabled)
+                if (baseConfig.serverAddress.isNotBlank() && !obj.has("original_host")) {
+                    obj.put("original_host", baseConfig.serverAddress)
+                }
                 effectiveRawJson = obj.toString()
-                effectiveMtu = 1320
-                DebugLogger.i(TAG, "WS bypass enabled in TunnelConfig (mode=${wsMode.ifBlank { "yc-apigw" }}, mtu=1320, no_dtls=true)")
+                if (wsBypassEnabled) {
+                    effectiveMtu = TunnelConfig.WS_BYPASS_MTU
+                }
+                DebugLogger.i(
+                    TAG,
+                    "WS bypass params prepared (active=$wsBypassEnabled, auto=$effectiveAutoBypass, mode=${wsMode.ifBlank { "yc-apigw" }}, mtu=$effectiveMtu)"
+                )
             } catch (e: Exception) {
                 DebugLogger.w(TAG, "Failed to inject WS bypass parameters: ${e.message}")
             }
@@ -154,7 +168,9 @@ object TunnelConfigAssembler {
             routes = computedRoutes,
             bypassSubnets = bypassSubnetsList,
             rawConfigJson = effectiveRawJson,
-            killSwitchEnabled = killSwitchEnabled
+            killSwitchEnabled = killSwitchEnabled,
+            autoBypassEnabled = effectiveAutoBypass,
+            directMtu = directMtu
         )
     }
 }

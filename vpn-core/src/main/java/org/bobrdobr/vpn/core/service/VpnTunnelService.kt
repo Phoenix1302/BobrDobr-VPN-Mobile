@@ -40,6 +40,7 @@ import org.bobrdobr.vpn.core.model.TunnelConfig
 import org.bobrdobr.vpn.core.model.TunnelStats
 import org.bobrdobr.vpn.core.model.VpnProtocol
 import org.bobrdobr.vpn.core.model.VpnState
+import org.bobrdobr.vpn.core.network.DirectReachabilityProbe
 import org.bobrdobr.vpn.core.routing.CidrUtils
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -79,6 +80,9 @@ class VpnTunnelService : VpnService(), SocketProtector {
 
         private val _isUiVisible = MutableStateFlow(true)
         val isUiVisible: StateFlow<Boolean> = _isUiVisible.asStateFlow()
+
+        private val _isWsBypassActive = MutableStateFlow(false)
+        val isWsBypassActive: StateFlow<Boolean> = _isWsBypassActive.asStateFlow()
 
         private var _currentConfig: TunnelConfig? = null
         val currentConfig: TunnelConfig? get() = _currentConfig
@@ -153,9 +157,13 @@ class VpnTunnelService : VpnService(), SocketProtector {
     private var connectJob: Job? = null
     private var lastMeasuredPingMs: Long = 0L
     private var lastNotifiedState: VpnState? = null
+    private var lastNotifiedBypass: Boolean? = null
     private var activeAssignedIpv4: String? = null
     private var isUserInitiatedStop = false
     private var activeAssignedPrefix: Int = 24
+    private var sessionIsReconnect: Boolean = false
+    private var sessionFallbackAttempted: Boolean = false
+    private var lastTransportDesc: String = "NONE"
 
     override fun onCreate() {
         super.onCreate()
@@ -171,7 +179,15 @@ class VpnTunnelService : VpnService(), SocketProtector {
             onStateChanged = { sessionId, state ->
                 serviceScope.launch {
                     if (sessionId != sessionCounter.get()) return@launch
+                    if (state is VpnState.Error && !isAuthOrPolicyError(state.message)) {
+                        if (maybeTriggerAutoBypassFallback(state.message, sessionId)) {
+                            return@launch
+                        }
+                    }
                     DebugLogger.i(TAG, "NativeEngineController onStateChanged: $state")
+                    if (state is VpnState.Disconnected) {
+                        _isWsBypassActive.value = false
+                    }
                     _vpnState.value = state
                     updateNotification(state)
 
@@ -522,6 +538,7 @@ class VpnTunnelService : VpnService(), SocketProtector {
                 wsBypassUrl = jsonCheck.optString("ws_url", "")
             } catch (_: Exception) {}
         }
+        _isWsBypassActive.value = isWsBypass
 
         // Pre-resolve server hostname (or APIGW hostname in WS bypass mode) to IPv4 BEFORE establish()
         var resolvedServerIp: String? = null
@@ -790,7 +807,12 @@ class VpnTunnelService : VpnService(), SocketProtector {
 
         // Launch native engine
         val protector = SocketProtector { fd ->
-            sessionId == sessionCounter.get() && prepareTransportSocket(fd, network)
+            if (sessionId != sessionCounter.get()) return@SocketProtector false
+            val targetNetwork = currentPhysicalNetwork?.takeIf { it in physicalNetworks }
+                ?: network?.takeIf { it in physicalNetworks }
+                ?: connectionNetwork?.takeIf { it in physicalNetworks }
+                ?: network
+            prepareTransportSocket(fd, targetNetwork)
         }
         val startResult = engineController.startTunnel(effectiveConfig, rawFd, protector, tunConfigCallback, sessionId)
         if (sessionId != sessionCounter.get()) {
@@ -812,6 +834,9 @@ class VpnTunnelService : VpnService(), SocketProtector {
             delay(25000L)
             if (sessionId == sessionCounter.get() &&
                 (_vpnState.value is VpnState.Connecting || _vpnState.value is VpnState.Reconnecting)) {
+                if (maybeTriggerAutoBypassFallback("handshake timeout", sessionId)) {
+                    return@launch
+                }
                 val errMsg = "Сервер не ответил на запрос подключения (таймаут рукопожатия). Проверьте настройки или выберите другой шлюз."
                 DebugLogger.w(TAG, errMsg)
                 val timeoutState = VpnState.Error(
@@ -846,8 +871,7 @@ class VpnTunnelService : VpnService(), SocketProtector {
                 // The duplicate shares the socket binding. The engine still owns the original fd.
                 ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
             } catch (e: Exception) {
-                DebugLogger.w(TAG, "Transport socket binding failed on network ${network.networkHandle}", e)
-                return false
+                DebugLogger.w(TAG, "Transport socket binding failed on network ${network.networkHandle}, falling back to protect() only", e)
             }
         }
         return protectSocket(fd)
@@ -913,33 +937,126 @@ class VpnTunnelService : VpnService(), SocketProtector {
         }
     }
 
-    private fun launchConnection(config: TunnelConfig, network: Network?, reconnecting: Boolean) {
+    private fun describeTransport(network: Network?): String {
+        if (network == null) return "NONE"
+        val caps = physicalNetworks[network] ?: connectivityManager.getNetworkCapabilities(network)
+            ?: return "UNKNOWN"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
+            else -> "OTHER"
+        }
+    }
+
+    private fun isAuthOrPolicyError(message: String): Boolean {
+        val msg = message.lowercase()
+        return listOf(
+            "authentication failed",
+            "неверный пароль",
+            "invalid credentials",
+            "401",
+            "403",
+            "revoked",
+            "expired",
+            "blocked"
+        ).any { msg.contains(it) }
+    }
+
+    private fun maybeTriggerAutoBypassFallback(reason: String, sessionId: Long): Boolean {
+        if (sessionId != sessionCounter.get() || isUserInitiatedStop) return false
+        if (!sessionIsReconnect || sessionFallbackAttempted) return false
+        val cfg = requestedConfig ?: activeConfig ?: return false
+        if (!cfg.autoBypassEnabled || cfg.protocol != VpnProtocol.OPENCONNECT) return false
+        if (cfg.isWsBypassEnabled() || !cfg.isWsBypassConfigured()) return false
+
+        val net = connectionNetwork
+        if (net != null) {
+            DirectReachabilityProbe.markRestricted(net.networkHandle)
+        }
+        DebugLogger.w(
+            TAG,
+            "Auto-bypass safety fallback: direct reconnect failed ($reason) on net=${net?.networkHandle}; switching to WS bypass"
+        )
+        val bypassConfig = cfg.withWsBypass(true)
+        requestedConfig = bypassConfig
+        launchConnection(bypassConfig, net, reconnecting = true, fallbackAttempted = true)
+        return true
+    }
+
+    private fun launchConnection(
+        config: TunnelConfig,
+        network: Network?,
+        reconnecting: Boolean,
+        fallbackAttempted: Boolean = false
+    ) {
         connectJob?.cancel()
         watchdogJob?.cancel()
         // Reuse only the TUN from the running Rust session for this very same profile.
         val reuseTun = reconnecting && _vpnState.value is VpnState.Connected &&
             config.protocol != VpnProtocol.OPENCONNECT
         val sessionId = sessionCounter.incrementAndGet()
+        val prevTransport = lastTransportDesc
+        val newTransport = describeTransport(network)
+        lastTransportDesc = newTransport
         connectionNetwork = network
+        sessionIsReconnect = reconnecting
+        sessionFallbackAttempted = fallbackAttempted
         if (reconnecting) {
             val state = VpnState.Reconnecting(config.protocol, reason = "Physical network changed")
             _vpnState.value = state
             updateNotification(state)
         }
-        DebugLogger.i(TAG, "Starting VPN session $sessionId on network ${network?.networkHandle}")
+        DebugLogger.i(TAG, "Starting VPN session $sessionId on network ${network?.networkHandle} ($prevTransport -> $newTransport, reconnecting=$reconnecting, autoBypass=${config.autoBypassEnabled})")
         connectJob = serviceScope.launch(Dispatchers.IO) {
             tunnelMutex.withLock {
                 if (!isActive || sessionId != sessionCounter.get()) return@withLock
+                var effectiveConfigForSession = config
+                if (reconnecting && !fallbackAttempted &&
+                    config.autoBypassEnabled &&
+                    config.protocol == VpnProtocol.OPENCONNECT &&
+                    config.isWsBypassConfigured() &&
+                    network != null
+                ) {
+                    val endpoint = config.extractDirectEndpoint()
+                    if (endpoint != null) {
+                        val (host, port, sni) = endpoint
+                        val probe = DirectReachabilityProbe.isDirectOpenConnectReachable(
+                            network = network,
+                            host = host,
+                            port = port,
+                            sni = sni,
+                            cachedIp = resolvedIpCache[host],
+                            timeoutMs = DirectReachabilityProbe.DEFAULT_TIMEOUT_MS
+                        )
+                        if (!isActive || sessionId != sessionCounter.get()) return@withLock
+                        val wasBypass = config.isWsBypassEnabled()
+                        val nextBypass = !probe.reachable
+                        effectiveConfigForSession = config.withWsBypass(nextBypass)
+                        requestedConfig = effectiveConfigForSession
+                        DebugLogger.i(
+                            TAG,
+                            "Auto-bypass probe ($prevTransport -> $newTransport, net=${network.networkHandle}): " +
+                                "direct=${probe.reachable} in ${probe.elapsedMs}ms (cached=${probe.fromCache}, detail=${probe.detail}) -> " +
+                                "${if (nextBypass) "WS BYPASS" else "DIRECT"} (wasBypass=$wasBypass)"
+                        )
+                    }
+                }
                 try {
-                    establishTunnel(config, sessionId, network, reuseTun)
+                    establishTunnel(effectiveConfigForSession, sessionId, network, reuseTun)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     if (sessionId == sessionCounter.get()) {
+                        if (!isAuthOrPolicyError(e.message.orEmpty()) &&
+                            maybeTriggerAutoBypassFallback(e.message ?: e.javaClass.simpleName, sessionId)
+                        ) {
+                            return@withLock
+                        }
                         closeTunResources()
                         val error = VpnState.Error(
                             message = e.message ?: "Failed to establish VPN transport",
-                            protocol = config.protocol,
+                            protocol = effectiveConfigForSession.protocol,
                             throwable = e,
                             canRetry = true
                         )
@@ -1006,6 +1123,7 @@ class VpnTunnelService : VpnService(), SocketProtector {
                 lastMeasuredPingMs = 0L
 
                 if (stopSession != sessionCounter.get()) return@withLock
+                _isWsBypassActive.value = false
                 _vpnState.value = VpnState.Disconnected
                 _tunnelStats.value = TunnelStats.EMPTY
                 updateNotification(VpnState.Disconnected)
@@ -1049,6 +1167,7 @@ class VpnTunnelService : VpnService(), SocketProtector {
         closeTunResources()
 
         _currentConfig = null
+        _isWsBypassActive.value = false
         _vpnState.value = VpnState.Disconnected
         _tunnelStats.value = TunnelStats.EMPTY
         physicalNetworks.clear()
@@ -1203,6 +1322,7 @@ class VpnTunnelService : VpnService(), SocketProtector {
 
     private fun startForegroundNotification(state: VpnState) {
         lastNotifiedState = state
+        lastNotifiedBypass = _isWsBypassActive.value
         val notification = buildNotification(state)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceCompat.startForeground(
@@ -1217,21 +1337,24 @@ class VpnTunnelService : VpnService(), SocketProtector {
     }
 
     private fun updateNotification(state: VpnState) {
-        if (lastNotifiedState == state) {
+        val currentBypass = _isWsBypassActive.value
+        if (lastNotifiedState == state && lastNotifiedBypass == currentBypass) {
             return
         }
         lastNotifiedState = state
+        lastNotifiedBypass = currentBypass
         val notification = buildNotification(state)
         notificationManager.notify(NOTIFICATION_ID, notification)
     }
 
     private fun buildNotification(state: VpnState): Notification {
         val serverName = activeConfig?.serverName ?: "Сервер"
+        val bypassSuffix = if (_isWsBypassActive.value) " · Обход" else ""
 
         val (contentTitle, contentText) = when (state) {
             is VpnState.Connected -> Pair(
                 "БобрДобр VPN: Плотина под защитой",
-                "Плотина под надежной защитой! (${state.protocol.displayName} - $serverName)"
+                "Плотина под надежной защитой! (${state.protocol.displayName}$bypassSuffix - $serverName)"
             )
             is VpnState.Connecting -> Pair(
                 "БобрДобр VPN: Возведение плотины…",

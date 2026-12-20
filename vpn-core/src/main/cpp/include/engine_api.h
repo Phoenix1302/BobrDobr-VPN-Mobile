@@ -26,6 +26,7 @@ extern "C" {
 #define STATUS_DISCONNECTING  3
 #define STATUS_RECONNECTING   4
 #define STATUS_ERROR          5
+#define STATUS_DIAGNOSTIC     6
 
 /* Engine Result Error Codes */
 #define ENGINE_SUCCESS              0

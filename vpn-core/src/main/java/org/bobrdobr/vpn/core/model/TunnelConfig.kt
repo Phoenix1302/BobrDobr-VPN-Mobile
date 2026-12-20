@@ -39,10 +39,13 @@ data class TunnelConfig(
     val serverAddress: String = "",
     val serverPort: Int = 443,
     val rawConfigJson: String = "{}",
-    val killSwitchEnabled: Boolean = false
+    val killSwitchEnabled: Boolean = false,
+    val autoBypassEnabled: Boolean = false,
+    val directMtu: Int = mtu
 ) {
     companion object {
         const val DEFAULT_MTU = 1360
+        const val WS_BYPASS_MTU = 1320
         const val MIN_MTU = 1280
         const val MAX_MTU = 1500
 
@@ -112,7 +115,9 @@ data class TunnelConfig(
                 serverAddress = obj.optString("serverAddress", ""),
                 serverPort = obj.optInt("serverPort", 443),
                 rawConfigJson = obj.optString("rawConfigJson", "{}"),
-                killSwitchEnabled = obj.optBoolean("killSwitchEnabled", false)
+                killSwitchEnabled = obj.optBoolean("killSwitchEnabled", false),
+                autoBypassEnabled = obj.optBoolean("autoBypassEnabled", false),
+                directMtu = obj.optInt("directMtu", obj.optInt("mtu", DEFAULT_MTU))
             )
         }
     }
@@ -162,6 +167,90 @@ data class TunnelConfig(
         obj.put("serverPort", serverPort)
         obj.put("rawConfigJson", rawConfigJson)
         obj.put("killSwitchEnabled", killSwitchEnabled)
+        obj.put("autoBypassEnabled", autoBypassEnabled)
+        obj.put("directMtu", directMtu)
         return obj.toString()
     }
+
+    /**
+     * Returns true if this OpenConnect config currently has WS bypass enabled.
+     */
+    fun isWsBypassEnabled(): Boolean {
+        if (protocol != VpnProtocol.OPENCONNECT || !rawConfigJson.trim().startsWith("{")) return false
+        return try {
+            JSONObject(rawConfigJson).optBoolean("ws_bypass", false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Returns true if WS bypass credentials/URL are embedded in this OpenConnect config,
+     * allowing seamless switching between direct and WS bypass transports.
+     */
+    fun isWsBypassConfigured(): Boolean {
+        if (protocol != VpnProtocol.OPENCONNECT || !rawConfigJson.trim().startsWith("{")) return false
+        return try {
+            val obj = JSONObject(rawConfigJson)
+            obj.optString("ws_url", "").isNotBlank() && obj.optString("ws_auth_secret", "").isNotBlank()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Extracts the direct OpenConnect host, port, and TLS SNI for reachability probing.
+     */
+    fun extractDirectEndpoint(): Triple<String, Int, String>? {
+        if (protocol != VpnProtocol.OPENCONNECT) return null
+        val port = if (serverPort in 1..65535) serverPort else 443
+        var host = serverAddress.trim()
+        var sni = ""
+        if (rawConfigJson.trim().startsWith("{")) {
+            try {
+                val obj = JSONObject(rawConfigJson)
+                val origHost = obj.optString("original_host", "").trim()
+                val tlsSni = obj.optString("tls_sni", "").trim()
+                val jsonHost = obj.optString("host", "").trim()
+                host = origHost.ifBlank { tlsSni.ifBlank { jsonHost.ifBlank { host } } }
+                sni = tlsSni.ifBlank { origHost.ifBlank { host } }
+            } catch (_: Exception) {}
+        }
+        if (host.isBlank()) return null
+        return Triple(host, port, sni.ifBlank { host })
+    }
+
+    /**
+     * Returns a copy of this OpenConnect config with WS bypass toggled on or off,
+     * restoring [directMtu] and DTLS when switching to direct mode.
+     */
+    fun withWsBypass(enabled: Boolean): TunnelConfig {
+        if (protocol != VpnProtocol.OPENCONNECT || !rawConfigJson.trim().startsWith("{")) return this
+        return try {
+            val obj = JSONObject(rawConfigJson)
+            obj.put("ws_bypass", enabled)
+            obj.put("no_dtls", enabled)
+            if (!enabled) {
+                obj.remove("ws_resolved_ip")
+                // Restore original domain host if a previous connect rewrote it to an IP
+                val origHost = obj.optString("original_host", "").trim()
+                if (origHost.isNotBlank()) {
+                    obj.put("host", origHost)
+                }
+            }
+            val restoredServerAddress = if (!enabled) {
+                obj.optString("original_host", "").trim().ifBlank { serverAddress }
+            } else {
+                serverAddress
+            }
+            copy(                
+                serverAddress = restoredServerAddress,
+                mtu = if (enabled) WS_BYPASS_MTU else directMtu.coerceIn(MIN_MTU, MAX_MTU),
+                rawConfigJson = obj.toString()
+            )
+        } catch (_: Exception) {
+            this
+        }
+    }
 }
+

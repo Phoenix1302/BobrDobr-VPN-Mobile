@@ -660,11 +660,13 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 				default:
 					base.Info(msg)
 				}
-				// Forward redacted wsshim diagnostics into DebugLogger via status_callback while connecting.
+				// Forward redacted wsshim diagnostics into DebugLogger while connecting AND connected.
 				// Use lock-free engineStateAtomic to prevent AB-BA deadlock with stop_tunnel()/shim.Close().
+				// STATUS_DIAGNOSTIC logs into DebugLogger without mutating VpnState in the UI.
 				if level == "ERROR" || level == "WARN" || level == "INFO" {
-					if engineStateAtomic.Load() == engineStateConnecting {
-						reportStatus(C.STATUS_CONNECTING, "[wsshim]["+level+"] "+msg)
+					st := engineStateAtomic.Load()
+					if st == engineStateConnecting || st == engineStateConnected {
+						reportStatus(C.STATUS_DIAGNOSTIC, "[wsshim]["+level+"] "+msg)
 					}
 				}
 			},

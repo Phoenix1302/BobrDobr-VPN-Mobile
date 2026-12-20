@@ -83,11 +83,14 @@ class VpnTileService : TileService() {
                     val prefs = getSharedPreferences("bobrdobr_vpn_prefs", Context.MODE_PRIVATE)
                     val servers = repo.allServers.value
                     val savedMode = prefs.getString(com.bobrdobr.vpn.ui.viewmodel.MainViewModel.KEY_BYPASS_MODE, null)
-                    val wsBypassOn = if (savedMode != null) {
-                        com.bobrdobr.vpn.network.BypassMode.fromPref(savedMode) == com.bobrdobr.vpn.network.BypassMode.ON
+                    val bypassMode = if (savedMode != null) {
+                        com.bobrdobr.vpn.network.BypassMode.fromPref(savedMode)
+                    } else if (prefs.getBoolean(com.bobrdobr.vpn.ui.viewmodel.MainViewModel.KEY_WS_BYPASS_ENABLED, false)) {
+                        com.bobrdobr.vpn.network.BypassMode.ON
                     } else {
-                        prefs.getBoolean(com.bobrdobr.vpn.ui.viewmodel.MainViewModel.KEY_WS_BYPASS_ENABLED, false)
+                        com.bobrdobr.vpn.network.BypassMode.AUTO
                     }
+                    val wsBypassOn = (bypassMode == com.bobrdobr.vpn.network.BypassMode.ON)
                     val eligibleServers = if (wsBypassOn) {
                         servers.filter { it.protocol == org.bobrdobr.vpn.core.model.VpnProtocol.OPENCONNECT }
                     } else {
@@ -116,6 +119,7 @@ class VpnTileService : TileService() {
                             fallbackDnsSelection = selectedDns,
                             killSwitchEnabled = killSwitchEnabled,
                             wsBypassEnabled = wsBypassOn,
+                            autoBypassEnabled = (bypassMode == com.bobrdobr.vpn.network.BypassMode.AUTO),
                             wsUrl = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_URL,
                             wsAuthSecret = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_AUTH_SECRET,
                             wsMode = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_MODE,

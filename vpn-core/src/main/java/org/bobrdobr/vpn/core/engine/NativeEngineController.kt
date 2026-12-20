@@ -50,6 +50,10 @@ class NativeEngineController(
             currentServer = activeConfig?.serverName
         }
         val statusName = JniBridge.statusToString(statusCode)
+        if (statusCode == JniBridge.STATUS_DIAGNOSTIC) {
+            DebugLogger.i(TAG, "Native diagnostic: $message")
+            return@StatusListener
+        }
         DebugLogger.i(TAG, "Native status update callback: code=$statusCode ($statusName), message='$message'")
 
         val newState = when (statusCode) {

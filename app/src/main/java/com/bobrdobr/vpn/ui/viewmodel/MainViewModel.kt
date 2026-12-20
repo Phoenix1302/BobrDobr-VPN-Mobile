@@ -233,6 +233,18 @@ class MainViewModel : ViewModel() {
                 prevState = state
             }
         }
+
+        // Keep UI bypass indicator synchronized with automatic transport switches in VpnTunnelService.
+        viewModelScope.launch {
+            VpnTunnelService.isWsBypassActive.collect { activeBypass ->
+                if (_bypassMode.value == BypassMode.AUTO && isTunnelActive()) {
+                    if (_bypassSessionActive.value != activeBypass || _wsBypassEnabled.value != activeBypass) {
+                        _bypassSessionActive.value = activeBypass
+                        _wsBypassEnabled.value = activeBypass
+                    }
+                }
+            }
+        }
     }
 
     private fun hasOpenConnectServer(): Boolean {
@@ -592,6 +604,7 @@ class MainViewModel : ViewModel() {
             fallbackDnsSelection = _selectedDns.value,
             killSwitchEnabled = _killSwitchEnabled.value,
             wsBypassEnabled = _wsBypassEnabled.value,
+            autoBypassEnabled = (_bypassMode.value == BypassMode.AUTO),
             wsUrl = DEFAULT_WS_BYPASS_URL,
             wsAuthSecret = DEFAULT_WS_BYPASS_AUTH_SECRET,
             wsMode = DEFAULT_WS_BYPASS_MODE,

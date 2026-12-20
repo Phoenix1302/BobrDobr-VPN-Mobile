@@ -16,6 +16,7 @@ object JniBridge {
     const val STATUS_DISCONNECTING = 3
     const val STATUS_RECONNECTING = 4
     const val STATUS_ERROR = 5
+    const val STATUS_DIAGNOSTIC = 6
 
     const val ENGINE_SUCCESS = 0
     const val ENGINE_ERR_GENERIC = -1
@@ -48,6 +49,7 @@ object JniBridge {
         STATUS_DISCONNECTING -> "DISCONNECTING (3)"
         STATUS_RECONNECTING -> "RECONNECTING (4)"
         STATUS_ERROR -> "ERROR (5)"
+        STATUS_DIAGNOSTIC -> "DIAGNOSTIC (6)"
         else -> "UNKNOWN ($code)"
     }
 

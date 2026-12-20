@@ -528,7 +528,7 @@ func (sess *wsSession) performReconnect() bool {
 				_ = oldConn.Close()
 			}
 			go sess.readLoop(newConn, newGen)
-			sess.shim.log("INFO", "WS shim reconnected successfully")
+			sess.shim.log("INFO", fmt.Sprintf("WS shim reconnected successfully (gen=%d, %s)", newGen, sess.formatStats()))
 			return true
 		}
 
