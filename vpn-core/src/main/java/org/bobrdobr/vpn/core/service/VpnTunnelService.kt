@@ -58,6 +58,10 @@ import java.util.concurrent.atomic.AtomicLong
  * ParcelFileDescriptor.detachFd(), network-aware transport reconnection,
  * 2-phase dynamic TUN initialization for CSTP, and routing loop prevention via VpnService.protect(fd).
  */
+interface TransportConfigProvider {
+    fun refreshTransportConfig(config: TunnelConfig): TunnelConfig
+}
+
 class VpnTunnelService : VpnService(), SocketProtector {
 
     companion object {
@@ -1011,14 +1015,29 @@ class VpnTunnelService : VpnService(), SocketProtector {
         connectJob = serviceScope.launch(Dispatchers.IO) {
             tunnelMutex.withLock {
                 if (!isActive || sessionId != sessionCounter.get()) return@withLock
-                var effectiveConfigForSession = config
+                val latest = try {
+                    (application as? TransportConfigProvider)?.refreshTransportConfig(config) ?: config
+                } catch (e: IllegalArgumentException) {
+                    engineController.stopTunnel()
+                    closeTunResources()
+                    if (sessionId == sessionCounter.get()) {
+                        _isWsBypassActive.value = false
+                        val error = VpnState.Error(e.message.orEmpty(), config.protocol)
+                        _vpnState.value = error
+                        updateNotification(error)
+                    }
+                    return@withLock
+                }
+                if (!isActive || sessionId != sessionCounter.get()) return@withLock
+                requestedConfig = latest
+                var effectiveConfigForSession = latest
                 if (reconnecting && !fallbackAttempted &&
                     config.autoBypassEnabled &&
                     config.protocol == VpnProtocol.OPENCONNECT &&
-                    config.isWsBypassConfigured() &&
+                    latest.isWsBypassConfigured() &&
                     network != null
                 ) {
-                    val endpoint = config.extractDirectEndpoint()
+                    val endpoint = latest.extractDirectEndpoint()
                     if (endpoint != null) {
                         val (host, port, sni) = endpoint
                         val probe = DirectReachabilityProbe.isDirectOpenConnectReachable(
@@ -1032,7 +1051,7 @@ class VpnTunnelService : VpnService(), SocketProtector {
                         if (!isActive || sessionId != sessionCounter.get()) return@withLock
                         val wasBypass = config.isWsBypassEnabled()
                         val nextBypass = !probe.reachable
-                        effectiveConfigForSession = config.withWsBypass(nextBypass)
+                        effectiveConfigForSession = latest.withWsBypass(nextBypass)
                         requestedConfig = effectiveConfigForSession
                         DebugLogger.i(
                             TAG,

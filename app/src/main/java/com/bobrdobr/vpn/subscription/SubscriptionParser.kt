@@ -170,6 +170,14 @@ object SubscriptionParser {
             }
         }
 
+        val (wsBypassConfig, wsBypassError) = WsBypassConfig.parseFromSubscriptionJson(
+            obj = root.optJSONObject("ws_bypass"),
+            serverHost = serverHost
+        )
+        if (wsBypassError != null) {
+            DebugLogger.w(TAG, "WS bypass config rejected: $wsBypassError")
+        }
+
         return SubscriptionInfo(
             hasSubscription = true,
             url = sourceUrl,
@@ -184,6 +192,8 @@ object SubscriptionParser {
             isFrozen = isFrozen,
             isActive = (status is SubscriptionStatus.Active) && isFrozen == 0,
             profiles = profilesList,
+            wsBypass = wsBypassConfig,
+            wsBypassError = wsBypassError,
             lastSyncTime = System.currentTimeMillis()
         )
     }

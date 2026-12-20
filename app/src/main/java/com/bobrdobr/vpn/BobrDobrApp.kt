@@ -1,10 +1,18 @@
 package com.bobrdobr.vpn
 
 import android.app.Application
+import com.bobrdobr.vpn.routing.TunnelConfigAssembler
 import com.bobrdobr.vpn.subscription.SubscriptionManager
 import org.bobrdobr.vpn.core.logger.DebugLogger
+import org.bobrdobr.vpn.core.model.TunnelConfig
+import org.bobrdobr.vpn.core.service.TransportConfigProvider
 
-class BobrDobrApp : Application() {
+class BobrDobrApp : Application(), TransportConfigProvider {
+
+    override fun refreshTransportConfig(config: TunnelConfig): TunnelConfig {
+        val settings = SubscriptionManager.getInstance(this).getActiveWsBypassConfig()
+        return TunnelConfigAssembler.applyWsConfig(config, config.isWsBypassEnabled(), settings)
+    }
 
     companion object {
         private const val TAG = "BobrDobrApp"

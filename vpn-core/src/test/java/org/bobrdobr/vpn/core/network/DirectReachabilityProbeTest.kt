@@ -11,6 +11,23 @@ import kotlin.concurrent.thread
 class DirectReachabilityProbeTest {
 
     @Test
+    fun slowDnsDoesNotHoldUpReconnect() = runBlocking {
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            val result = DirectReachabilityProbe.probeTlsOverSocket(host = "slow.invalid", port = 443,
+                timeoutMs = 100L, resolveAddresses = {
+                    try { release.await(2, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) {
+                        release.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    emptyArray()
+                })
+            assertFalse(result.reachable)
+            assertTrue(result.detail.startsWith("timeout"))
+            assertTrue(result.elapsedMs < 1000L)
+        } finally { release.countDown() }
+    }
+
+    @Test
     fun detectsImmediateResetOnClientHelloAsUnreachable() = runBlocking {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             val worker = thread(isDaemon = true) {

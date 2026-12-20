@@ -111,6 +111,8 @@ fun DiagnosticsScreen(
     val isDebugMode by DebugLogger.isDebugModeEnabled.collectAsStateWithLifecycle()
     val logs by DebugLogger.logsFlow.collectAsStateWithLifecycle()
     val wsBypassEnabled by viewModel.wsBypassEnabled.collectAsStateWithLifecycle()
+    val isWsBypassAvailable by viewModel.isWsBypassAvailable.collectAsStateWithLifecycle()
+    val wsBypassConfigError by viewModel.wsBypassConfigError.collectAsStateWithLifecycle()
     val bypassMode by viewModel.bypassMode.collectAsStateWithLifecycle()
     val networkEnvState by viewModel.networkEnvState.collectAsStateWithLifecycle()
     val vpnState by viewModel.vpnState.collectAsStateWithLifecycle()
@@ -727,13 +729,27 @@ fun DiagnosticsScreen(
                     )
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = when (bypassMode) {
-                            BypassMode.AUTO -> "Автоматически определяет ограничения сети и предлагает резервный канал при недоступности прямого подключения."
-                            BypassMode.ON -> "Всегда используется резервный канал. Доступен только OpenConnect."
-                            BypassMode.OFF -> "Отключён. Все подключения выполняются напрямую."
+                        text = when {
+                            !isWsBypassAvailable && !wsBypassConfigError.isNullOrBlank() ->
+                                "Недоступен: $wsBypassConfigError"
+                            !isWsBypassAvailable && bypassMode == BypassMode.ON ->
+                                "Обязательный резервный канал недоступен. Измените режим для прямого подключения."
+                            !isWsBypassAvailable ->
+                                "Недоступен для текущей подписки. Подключения выполняются напрямую."
+                            bypassMode == BypassMode.AUTO ->
+                                "Автоматически определяет ограничения сети и предлагает резервный канал при недоступности прямого подключения."
+                            bypassMode == BypassMode.ON ->
+                                "Всегда используется резервный канал. Доступен только OpenConnect."
+                            else ->
+                                "Отключён. Все подключения выполняются напрямую."
                         },
                         style = MaterialTheme.typography.bodySmall.copy(
-                            color = if (bypassMode != BypassMode.OFF) NeonPurple else TextMuted,
+                            color = when {
+                                !isWsBypassAvailable && !wsBypassConfigError.isNullOrBlank() -> NeonAmber
+                                !isWsBypassAvailable -> TextMuted
+                                bypassMode != BypassMode.OFF -> NeonPurple
+                                else -> TextMuted
+                            },
                             fontSize = 11.5.sp,
                             lineHeight = 15.sp
                         )
@@ -746,8 +762,8 @@ fun DiagnosticsScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .background(BackgroundCardActive)
-                            .border(1.dp, CardBorder.copy(alpha = 0.8f), RoundedCornerShape(10.dp))
+                            .background(if (isWsBypassAvailable) BackgroundCardActive else BackgroundCardActive.copy(alpha = 0.45f))
+                            .border(1.dp, CardBorder.copy(alpha = if (isWsBypassAvailable) 0.8f else 0.4f), RoundedCornerShape(10.dp))
                             .padding(3.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -768,14 +784,14 @@ fun DiagnosticsScreen(
                                         color = if (selected) accent.copy(alpha = 0.7f) else Color.Transparent,
                                         shape = RoundedCornerShape(8.dp)
                                     )
-                                    .clickable { viewModel.setBypassMode(mode, context) }
+                                    .clickable(enabled = isWsBypassAvailable || mode != BypassMode.ON) { viewModel.setBypassMode(mode, context) }
                                     .padding(vertical = 9.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
                                     text = mode.label,
                                     style = MaterialTheme.typography.labelMedium.copy(
-                                        color = if (selected) accent else TextMuted,
+                                        color = if (selected) accent else TextMuted.copy(alpha = if (isWsBypassAvailable) 1f else 0.5f),
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                         fontSize = 12.5.sp
                                     )
@@ -785,7 +801,7 @@ fun DiagnosticsScreen(
                     }
                 }
 
-                if (bypassMode == BypassMode.AUTO) {
+                if (isWsBypassAvailable && bypassMode == BypassMode.AUTO) {
                     Spacer(modifier = Modifier.height(10.dp))
                     val (envText, envColor) = when (networkEnvState) {
                         NetworkEnvState.CHECKING -> "Сеть: выполняется проверка..." to NeonCyan

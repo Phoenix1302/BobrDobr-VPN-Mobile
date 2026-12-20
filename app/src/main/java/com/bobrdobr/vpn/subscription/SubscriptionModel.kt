@@ -244,6 +244,8 @@ data class SubscriptionInfo(
     val trafficUsedBytes: Long = 0L,
     val trafficLimitBytes: Long = 0L, // 0 = unlimited
     val profiles: List<SubscriptionProfile> = emptyList(),
+    val wsBypass: WsBypassConfig = WsBypassConfig(),
+    val wsBypassError: String? = null,
     val lastSyncTime: Long = 0L
 ) {
     val isAccountBlocked: Boolean

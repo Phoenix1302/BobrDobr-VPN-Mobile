@@ -192,7 +192,10 @@ data class TunnelConfig(
         if (protocol != VpnProtocol.OPENCONNECT || !rawConfigJson.trim().startsWith("{")) return false
         return try {
             val obj = JSONObject(rawConfigJson)
-            obj.optString("ws_url", "").isNotBlank() && obj.optString("ws_auth_secret", "").isNotBlank()
+            val wsUrl = obj.optString("ws_url", "").trim()
+            val secret = obj.optString("ws_auth_secret", "")
+            wsUrl.startsWith("wss://", ignoreCase = true) &&
+                secret.toByteArray(Charsets.UTF_8).size >= 16
         } catch (_: Exception) {
             false
         }
@@ -210,10 +213,10 @@ data class TunnelConfig(
             try {
                 val obj = JSONObject(rawConfigJson)
                 val origHost = obj.optString("original_host", "").trim()
-                val tlsSni = obj.optString("tls_sni", "").trim()
-                val jsonHost = obj.optString("host", "").trim()
-                host = origHost.ifBlank { tlsSni.ifBlank { jsonHost.ifBlank { host } } }
-                sni = tlsSni.ifBlank { origHost.ifBlank { host } }
+                val tlsSni = obj.optString("direct_tls_sni", obj.optString("tls_sni")).trim()
+                host = host.ifBlank { obj.optString("host").ifBlank { origHost } }
+                sni = obj.optJSONObject("camouflage")?.optString("tls_sni").orEmpty()
+                    .ifBlank { tlsSni }.ifBlank { origHost }.ifBlank { obj.optString("sni") }
             } catch (_: Exception) {}
         }
         if (host.isBlank()) return null
@@ -228,24 +231,28 @@ data class TunnelConfig(
         if (protocol != VpnProtocol.OPENCONNECT || !rawConfigJson.trim().startsWith("{")) return this
         return try {
             val obj = JSONObject(rawConfigJson)
+            val wasBypass = obj.optBoolean("ws_bypass")
+            if (!obj.has("direct_tls_sni")) {
+                obj.put("direct_tls_sni", obj.optString("original_tls_sni", obj.optString("tls_sni")))
+            }
+            if (!obj.has("direct_no_dtls")) {
+                obj.put("direct_no_dtls", !wasBypass && obj.optBoolean("no_dtls"))
+            }
             obj.put("ws_bypass", enabled)
-            obj.put("no_dtls", enabled)
+            obj.put("no_dtls", enabled || obj.getBoolean("direct_no_dtls"))
             if (!enabled) {
                 obj.remove("ws_resolved_ip")
-                // Restore original domain host if a previous connect rewrote it to an IP
-                val origHost = obj.optString("original_host", "").trim()
-                if (origHost.isNotBlank()) {
-                    obj.put("host", origHost)
+                val directSni = obj.getString("direct_tls_sni")
+                if (directSni.isEmpty()) obj.remove("tls_sni") else obj.put("tls_sni", directSni)
+            } else {
+                val bypassSni = obj.optString("ws_sni", "").trim()
+                if (bypassSni.isNotBlank()) {
+                    obj.put("tls_sni", bypassSni)
                 }
             }
-            val restoredServerAddress = if (!enabled) {
-                obj.optString("original_host", "").trim().ifBlank { serverAddress }
-            } else {
-                serverAddress
-            }
-            copy(                
-                serverAddress = restoredServerAddress,
-                mtu = if (enabled) WS_BYPASS_MTU else directMtu.coerceIn(MIN_MTU, MAX_MTU),
+            val bypassMtu = obj.optInt("ws_mtu", WS_BYPASS_MTU).coerceIn(MIN_MTU, MAX_MTU)
+            copy(
+                mtu = if (enabled) bypassMtu else directMtu.coerceIn(MIN_MTU, MAX_MTU),
                 rawConfigJson = obj.toString()
             )
         } catch (_: Exception) {

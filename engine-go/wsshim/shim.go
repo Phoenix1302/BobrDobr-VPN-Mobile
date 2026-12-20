@@ -25,6 +25,10 @@ const (
 	// MaxRawChunkSize leaves headroom under YC API Gateway's 32,768-byte frame limit
 	// after base64 expansion (ceil(22528/3)*4 == 30,040 B), JSON envelope (~107 B max), and WS header (8 B).
 	MaxRawChunkSize = 22528
+	// MaxRawWSChunkSize is the maximum raw binary frame chunk size in ws-rfc6455 mode.
+	MaxRawWSChunkSize = 32768
+	// MinAuthSecretBytes is the minimum length of auth_secret in raw UTF-8 bytes.
+	MinAuthSecretBytes = 16
 
 	// DefaultPingInterval keeps Yandex Cloud API Gateway idle connections alive (< 10 min limit).
 	DefaultPingInterval = 35 * time.Second
@@ -62,6 +66,9 @@ type Config struct {
 	PingInterval       time.Duration
 	ReconnectGrace     time.Duration
 	RotateAfter        time.Duration
+	MaxRawChunkBytes   int
+	CoalesceWindow     time.Duration
+	MinWriteGap        time.Duration
 	ResolvedIP         string
 	ProtectFn          func(socketFd int) bool
 	InsecureSkipVerify bool
@@ -96,11 +103,48 @@ func Start(parentCtx context.Context, cfg Config) (*Shim, error) {
 	if cfg.AuthSecret == "" {
 		return nil, errors.New("ws auth_secret is empty")
 	}
+	if len([]byte(cfg.AuthSecret)) < MinAuthSecretBytes {
+		return nil, fmt.Errorf("ws auth_secret is too short (minimum %d UTF-8 bytes)", MinAuthSecretBytes)
+	}
 	if cfg.Mode == "" {
 		cfg.Mode = ModeYcApigw
 	}
 	if cfg.Mode != ModeYcApigw && cfg.Mode != ModeRawWS {
 		return nil, fmt.Errorf("unsupported ws shim mode: %q", cfg.Mode)
+	}
+	if cfg.MaxRawChunkBytes < 0 {
+		return nil, errors.New("ws max_raw_chunk_bytes must be positive")
+	}
+	if cfg.Mode == ModeYcApigw {
+		if cfg.MaxRawChunkBytes == 0 {
+			cfg.MaxRawChunkBytes = MaxRawChunkSize
+		} else if cfg.MaxRawChunkBytes > MaxRawChunkSize {
+			return nil, fmt.Errorf("ws max_raw_chunk_bytes exceeds %s limit (%d > %d)", ModeYcApigw, cfg.MaxRawChunkBytes, MaxRawChunkSize)
+		}
+		if cfg.CoalesceWindow < 0 {
+			return nil, errors.New("ws coalesce_ms must be non-negative")
+		}
+		if cfg.CoalesceWindow == 0 {
+			cfg.CoalesceWindow = DefaultCoalesceWindow
+		}
+		if cfg.MinWriteGap < 0 {
+			return nil, errors.New("ws min_frame_gap_ms must be non-negative")
+		}
+		if cfg.MinWriteGap == 0 {
+			cfg.MinWriteGap = DefaultMinWriteGap
+		}
+	} else {
+		if cfg.MaxRawChunkBytes == 0 {
+			cfg.MaxRawChunkBytes = MaxRawWSChunkSize
+		} else if cfg.MaxRawChunkBytes > MaxRawWSChunkSize {
+			return nil, fmt.Errorf("ws max_raw_chunk_bytes exceeds %s limit (%d > %d)", ModeRawWS, cfg.MaxRawChunkBytes, MaxRawWSChunkSize)
+		}
+		if cfg.CoalesceWindow < 0 {
+			return nil, errors.New("ws coalesce_ms must be non-negative")
+		}
+		if cfg.MinWriteGap < 0 {
+			return nil, errors.New("ws min_frame_gap_ms must be non-negative")
+		}
 	}
 	if cfg.PingInterval <= 0 {
 		cfg.PingInterval = DefaultPingInterval
@@ -335,10 +379,7 @@ func (sess *wsSession) dialOnce(includeAck bool) (*wsConn, error) {
 		return nil, err
 	}
 	rawURL := BuildConnectURL(sess.shim.baseURL, sess.sid, token, includeAck, ack)
-	var minGap time.Duration
-	if sess.shim.cfg.Mode == ModeYcApigw {
-		minGap = DefaultMinWriteGap
-	}
+	minGap := sess.shim.cfg.MinWriteGap
 	return dialWS(sess.ctx, DialOptions{
 		TargetURL:          sess.shim.baseURL,
 		RawURL:             rawURL,
@@ -790,8 +831,16 @@ func (sess *wsSession) writeAllTCP(data []byte) error {
 }
 
 func (sess *wsSession) txLoop() {
+	maxChunk := sess.shim.cfg.MaxRawChunkBytes
+	if maxChunk <= 0 {
+		if sess.shim.cfg.Mode == ModeYcApigw {
+			maxChunk = MaxRawChunkSize
+		} else {
+			maxChunk = MaxRawWSChunkSize
+		}
+	}
 	if sess.shim.cfg.Mode != ModeYcApigw {
-		buf := make([]byte, 32768)
+		buf := make([]byte, maxChunk)
 		for sess.ctx.Err() == nil {
 			n, err := sess.tcpConn.Read(buf)
 			if n > 0 {
@@ -813,7 +862,11 @@ func (sess *wsSession) txLoop() {
 		return
 	}
 
-	// yc-apigw mode: coalesce small outbound TCP chunks in a ~5 ms window up to MaxRawChunkSize (22,528 B).
+	// yc-apigw mode: coalesce small outbound TCP chunks up to maxChunk bytes.
+	coalesceWindow := sess.shim.cfg.CoalesceWindow
+	if coalesceWindow <= 0 {
+		coalesceWindow = DefaultCoalesceWindow
+	}
 	type readResult struct {
 		data []byte
 		err  error
@@ -822,7 +875,7 @@ func (sess *wsSession) txLoop() {
 	go func() {
 		defer close(readCh)
 		for sess.ctx.Err() == nil {
-			buf := make([]byte, MaxRawChunkSize)
+			buf := make([]byte, maxChunk)
 			n, err := sess.tcpConn.Read(buf)
 			var data []byte
 			if n > 0 {
@@ -839,8 +892,8 @@ func (sess *wsSession) txLoop() {
 		}
 	}()
 
-	pending := make([]byte, 0, MaxRawChunkSize)
-	timer := time.NewTimer(DefaultCoalesceWindow)
+	pending := make([]byte, 0, maxChunk)
+	timer := time.NewTimer(coalesceWindow)
 	if !timer.Stop() {
 		select {
 		case <-timer.C:
@@ -887,7 +940,7 @@ func (sess *wsSession) txLoop() {
 			}
 			rem := res.data
 			for len(rem) > 0 {
-				space := MaxRawChunkSize - len(pending)
+				space := maxChunk - len(pending)
 				if space <= 0 {
 					if timerArmed {
 						if !timer.Stop() {
@@ -902,7 +955,7 @@ func (sess *wsSession) txLoop() {
 						sess.close()
 						return
 					}
-					space = MaxRawChunkSize
+					space = maxChunk
 				}
 				take := len(rem)
 				if take > space {
@@ -911,7 +964,7 @@ func (sess *wsSession) txLoop() {
 				pending = append(pending, rem[:take]...)
 				rem = rem[take:]
 
-				if len(pending) == MaxRawChunkSize {
+				if len(pending) == maxChunk {
 					if timerArmed {
 						if !timer.Stop() {
 							select {
@@ -926,7 +979,7 @@ func (sess *wsSession) txLoop() {
 						return
 					}
 				} else if !timerArmed {
-					timer.Reset(DefaultCoalesceWindow)
+					timer.Reset(coalesceWindow)
 					timerArmed = true
 				}
 			}

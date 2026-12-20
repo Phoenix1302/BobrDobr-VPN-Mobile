@@ -154,6 +154,11 @@ type ParsedConfig struct {
 	AuthSecret         string            `json:"auth_secret"`
 	WsMode             string            `json:"ws_mode"`
 	WsPingIntervalSec  int               `json:"ws_ping_interval_sec"`
+	WsRotateTTLSec     int               `json:"ws_rotate_ttl_sec"`
+	WsReconnectGraceSec int              `json:"ws_reconnect_grace_sec"`
+	WsMaxRawChunkBytes int               `json:"ws_max_raw_chunk_bytes"`
+	WsCoalesceMs       int               `json:"ws_coalesce_ms"`
+	WsMinFrameGapMs    int               `json:"ws_min_frame_gap_ms"`
 	WsResolvedIP       string            `json:"ws_resolved_ip"`
 	MTU                int               `json:"mtu"`
 	RawConfigJson      string            `json:"rawConfigJson"`
@@ -306,6 +311,21 @@ func mergeConfigs(primary *ParsedConfig, secondary *ParsedConfig) {
 	}
 	if secondary.WsPingIntervalSec != 0 && primary.WsPingIntervalSec == 0 {
 		primary.WsPingIntervalSec = secondary.WsPingIntervalSec
+	}
+	if secondary.WsRotateTTLSec != 0 && primary.WsRotateTTLSec == 0 {
+		primary.WsRotateTTLSec = secondary.WsRotateTTLSec
+	}
+	if secondary.WsReconnectGraceSec != 0 && primary.WsReconnectGraceSec == 0 {
+		primary.WsReconnectGraceSec = secondary.WsReconnectGraceSec
+	}
+	if secondary.WsMaxRawChunkBytes != 0 && primary.WsMaxRawChunkBytes == 0 {
+		primary.WsMaxRawChunkBytes = secondary.WsMaxRawChunkBytes
+	}
+	if secondary.WsCoalesceMs != 0 && primary.WsCoalesceMs == 0 {
+		primary.WsCoalesceMs = secondary.WsCoalesceMs
+	}
+	if secondary.WsMinFrameGapMs != 0 && primary.WsMinFrameGapMs == 0 {
+		primary.WsMinFrameGapMs = secondary.WsMinFrameGapMs
 	}
 	if secondary.WsResolvedIP != "" && primary.WsResolvedIP == "" {
 		primary.WsResolvedIP = secondary.WsResolvedIP
@@ -629,6 +649,22 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 		if pingSec <= 0 {
 			pingSec = int(wsshim.DefaultPingInterval.Seconds())
 		}
+		rotateSec := parsed.WsRotateTTLSec
+		if rotateSec <= 0 {
+			rotateSec = int(wsshim.DefaultClientRotateAfter.Seconds())
+		}
+		graceSec := parsed.WsReconnectGraceSec
+		if graceSec <= 0 {
+			graceSec = int(wsshim.DefaultReconnectGrace.Seconds())
+		}
+		var coalesceDur time.Duration
+		if parsed.WsCoalesceMs > 0 {
+			coalesceDur = time.Duration(parsed.WsCoalesceMs) * time.Millisecond
+		}
+		var minGapDur time.Duration
+		if parsed.WsMinFrameGapMs > 0 {
+			minGapDur = time.Duration(parsed.WsMinFrameGapMs) * time.Millisecond
+		}
 
 		// Preserve original VPN domain for both TLS SNI (Let's Encrypt check) and HTTP Host header.
 		origDomain := sni
@@ -642,13 +678,24 @@ func start_tunnel_v2(tun_fd C.int, config_json *C.char, cb C.protect_callback_fn
 			auth.Prof.HttpHost = origDomain
 		}
 
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(parsed.WsURL)), "wss://") {
+			base.Error("WS bypass requires wss:// URL")
+			reportStatus(C.STATUS_ERROR, "WS bypass init failed: ws_url must use wss://")
+			return failConnect(C.ENGINE_ERR_INVALID_CONFIG)
+		}
+
 		shim, err := wsshim.Start(ctx, wsshim.Config{
-			WSURL:        parsed.WsURL,
-			AuthSecret:   wsSecret,
-			Mode:         wsMode,
-			PingInterval: time.Duration(pingSec) * time.Second,
-			ResolvedIP:   parsed.WsResolvedIP,
-			ProtectFn:    protectSocket,
+			WSURL:            parsed.WsURL,
+			AuthSecret:       wsSecret,
+			Mode:             wsMode,
+			PingInterval:     time.Duration(pingSec) * time.Second,
+			RotateAfter:      time.Duration(rotateSec) * time.Second,
+			ReconnectGrace:   time.Duration(graceSec) * time.Second,
+			MaxRawChunkBytes: parsed.WsMaxRawChunkBytes,
+			CoalesceWindow:   coalesceDur,
+			MinWriteGap:      minGapDur,
+			ResolvedIP:       parsed.WsResolvedIP,
+			ProtectFn:        protectSocket,
 			LogFn: func(level, msg string) {
 				switch level {
 				case "ERROR":

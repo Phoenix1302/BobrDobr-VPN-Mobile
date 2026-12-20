@@ -2,6 +2,7 @@ package com.bobrdobr.vpn.routing
 
 import android.content.Context
 import com.bobrdobr.vpn.split.SplitTunnelManager
+import com.bobrdobr.vpn.subscription.WsBypassConfig
 import com.bobrdobr.vpn.ui.model.ServerProfile
 import org.bobrdobr.vpn.core.logger.DebugLogger
 import org.bobrdobr.vpn.core.model.CidrRoute
@@ -38,10 +39,7 @@ object TunnelConfigAssembler {
         killSwitchEnabled: Boolean = false,
         wsBypassEnabled: Boolean = false,
         autoBypassEnabled: Boolean = false,
-        wsUrl: String = "",
-        wsAuthSecret: String = "",
-        wsMode: String = "yc-apigw",
-        wsPingIntervalSec: Int = 35
+        wsBypassConfig: WsBypassConfig = WsBypassConfig()
     ): TunnelConfig {
         var baseConfig = profile.toTunnelConfig()
 
@@ -126,51 +124,36 @@ object TunnelConfigAssembler {
             filteredRoutes.distinct()
         }
 
-        var effectiveRawJson = baseConfig.rawConfigJson
-        val directMtu = baseConfig.mtu
-        var effectiveMtu = directMtu
-        val canConfigureWsBypass = baseConfig.protocol == VpnProtocol.OPENCONNECT &&
-            wsUrl.isNotBlank() && wsAuthSecret.isNotBlank()
-        val effectiveAutoBypass = autoBypassEnabled && canConfigureWsBypass
+        val config = baseConfig.copy(dnsServers = activeDns, routes = computedRoutes,
+            bypassSubnets = bypassSubnetsList, killSwitchEnabled = killSwitchEnabled,
+            autoBypassEnabled = autoBypassEnabled && profile.protocol == VpnProtocol.OPENCONNECT,
+            directMtu = baseConfig.mtu)
+        return applyWsConfig(config, wsBypassEnabled, wsBypassConfig)
+    }
 
-        if (canConfigureWsBypass && (wsBypassEnabled || effectiveAutoBypass)) {
-            try {
-                val obj = if (effectiveRawJson.trim().startsWith("{")) {
-                    org.json.JSONObject(effectiveRawJson)
-                } else {
-                    org.json.JSONObject()
-                }
-                obj.put("ws_bypass", wsBypassEnabled)
-                obj.put("ws_url", wsUrl)
-                obj.put("ws_auth_secret", wsAuthSecret)
-                obj.put("ws_mode", wsMode.ifBlank { "yc-apigw" })
-                obj.put("ws_ping_interval_sec", if (wsPingIntervalSec > 0) wsPingIntervalSec else 35)
-                obj.put("no_dtls", wsBypassEnabled)
-                if (baseConfig.serverAddress.isNotBlank() && !obj.has("original_host")) {
-                    obj.put("original_host", baseConfig.serverAddress)
-                }
-                effectiveRawJson = obj.toString()
-                if (wsBypassEnabled) {
-                    effectiveMtu = TunnelConfig.WS_BYPASS_MTU
-                }
-                DebugLogger.i(
-                    TAG,
-                    "WS bypass params prepared (active=$wsBypassEnabled, auto=$effectiveAutoBypass, mode=${wsMode.ifBlank { "yc-apigw" }}, mtu=$effectiveMtu)"
-                )
-            } catch (e: Exception) {
-                DebugLogger.w(TAG, "Failed to inject WS bypass parameters: ${e.message}")
-            }
+    fun applyWsConfig(config: TunnelConfig, useWs: Boolean, settings: WsBypassConfig): TunnelConfig {
+        if (config.protocol != VpnProtocol.OPENCONNECT || (!useWs && !config.autoBypassEnabled)) return config
+        val validatedWsCfg = settings.takeIf { it.enabled }?.validate()?.getOrNull()
+        require(validatedWsCfg != null || !useWs || config.autoBypassEnabled) {
+            "Резервный канал недоступен. Выберите другой режим подключения."
         }
-
-        return baseConfig.copy(
-            mtu = effectiveMtu,
-            dnsServers = activeDns,
-            routes = computedRoutes,
-            bypassSubnets = bypassSubnetsList,
-            rawConfigJson = effectiveRawJson,
-            killSwitchEnabled = killSwitchEnabled,
-            autoBypassEnabled = effectiveAutoBypass,
-            directMtu = directMtu
-        )
+        val obj = org.json.JSONObject(config.rawConfigJson)
+        if (validatedWsCfg != null) {
+                obj.put("ws_url", validatedWsCfg.wsUrl)
+                // Keep auth_secret as raw UTF-8 string (never hex-decoded, never logged).
+                obj.put("ws_auth_secret", validatedWsCfg.authSecret)
+                obj.put("ws_mode", validatedWsCfg.mode)
+                obj.put("ws_sni", validatedWsCfg.sni)
+                obj.put("ws_mtu", validatedWsCfg.mtu)
+                obj.put("ws_max_raw_chunk_bytes", validatedWsCfg.maxRawChunkBytes)
+                obj.put("ws_ping_interval_sec", validatedWsCfg.pingIntervalSec)
+                obj.put("ws_rotate_ttl_sec", validatedWsCfg.rotateTtlSec)
+                obj.put("ws_reconnect_grace_sec", validatedWsCfg.reconnectGraceSec)
+                obj.put("ws_coalesce_ms", validatedWsCfg.coalesceMs)
+                obj.put("ws_min_frame_gap_ms", validatedWsCfg.minFrameGapMs)
+        } else {
+            obj.keys().asSequence().filter { it.startsWith("ws_") }.toList().forEach { obj.remove(it) }
+        }
+        return config.copy(rawConfigJson = obj.toString()).withWsBypass(useWs && validatedWsCfg != null)
     }
 }

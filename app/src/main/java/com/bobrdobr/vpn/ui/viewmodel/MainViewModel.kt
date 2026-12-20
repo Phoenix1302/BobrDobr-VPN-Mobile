@@ -16,6 +16,7 @@ import com.bobrdobr.vpn.repository.ServerRepository
 import com.bobrdobr.vpn.split.SplitTunnelManager
 import com.bobrdobr.vpn.subscription.SubscriptionManager
 import com.bobrdobr.vpn.subscription.SubscriptionStatus
+import com.bobrdobr.vpn.subscription.WsBypassConfig
 import com.bobrdobr.vpn.subscription.canConnect
 import com.bobrdobr.vpn.ui.model.ServerProfile
 import kotlinx.coroutines.Job
@@ -50,12 +51,6 @@ class MainViewModel : ViewModel() {
         const val KEY_WS_BYPASS_ENABLED = "key_ws_bypass_enabled"
         const val KEY_BYPASS_MODE = "key_bypass_mode"
         const val DEFAULT_BYPASS_SUBNETS = ""
-
-        // Temporary pre-release test defaults for Yandex Cloud API Gateway WS bypass (1.1.0-pre)
-        const val DEFAULT_WS_BYPASS_URL = "wss://d5ddeik4efb8f7uerc03.pzzsjmlr.apigw.yandexcloud.net/ws"
-        const val DEFAULT_WS_BYPASS_AUTH_SECRET = "e036509dd8284434bfe1d754794056cb849b2fe0be60021ffdf0bb50ed009e64"
-        const val DEFAULT_WS_BYPASS_MODE = "yc-apigw"
-        const val DEFAULT_WS_BYPASS_PING_SEC = 35
 
         val EMPTY_SERVER = ServerProfile(
             id = "none",
@@ -112,6 +107,16 @@ class MainViewModel : ViewModel() {
     // Temporary bypass activation within AUTO mode once user confirms switching.
     private val _bypassSessionActive = MutableStateFlow(false)
 
+    // WS bypass configuration delivered by subscription (`ws_bypass` object in panel v1.5.0+).
+    private val _wsBypassConfig = MutableStateFlow(WsBypassConfig())
+    val wsBypassConfig: StateFlow<WsBypassConfig> = _wsBypassConfig.asStateFlow()
+
+    private val _isWsBypassAvailable = MutableStateFlow(false)
+    val isWsBypassAvailable: StateFlow<Boolean> = _isWsBypassAvailable.asStateFlow()
+
+    private val _wsBypassConfigError = MutableStateFlow<String?>(null)
+    val wsBypassConfigError: StateFlow<String?> = _wsBypassConfigError.asStateFlow()
+
     // Effective bypass flag consumed by UI locking/badges and TunnelConfigAssembler.
     private val _wsBypassEnabled = MutableStateFlow(false)
     val wsBypassEnabled: StateFlow<Boolean> = _wsBypassEnabled.asStateFlow()
@@ -166,12 +171,32 @@ class MainViewModel : ViewModel() {
                 p.edit().putString(KEY_BYPASS_MODE, migrated.prefValue).apply()
                 migrated
             }
+            val subManager = SubscriptionManager.getInstance(context)
+            val initialWsBypass = subManager.getActiveWsBypassConfig()
+            _wsBypassConfig.value = initialWsBypass
+            _isWsBypassAvailable.value = initialWsBypass.enabled
+            _wsBypassConfigError.value = subManager.subscriptionInfo.value.wsBypassError
+
             _bypassMode.value = resolvedMode
             _bypassSessionActive.value = false
-            _wsBypassEnabled.value = (resolvedMode == BypassMode.ON)
+            _wsBypassEnabled.value = initialWsBypass.enabled && (resolvedMode == BypassMode.ON)
         }
         if (isRepoInitialized) return
         isRepoInitialized = true
+        val subManager = SubscriptionManager.getInstance(context)
+        viewModelScope.launch {
+            subManager.subscriptionInfo.collect { info ->
+                _wsBypassConfig.value = info.wsBypass
+                _isWsBypassAvailable.value = info.wsBypass.enabled
+                _wsBypassConfigError.value = info.wsBypassError
+                if (!info.wsBypass.enabled) {
+                    _bypassSessionActive.value = false
+                    _bypassOfferDialog.value = null
+                    pendingServerForOffer = null
+                }
+                updateEffectiveBypassFlag(reconnectIfActive = false, context = appContext)
+            }
+        }
         val repo = ServerRepository.getInstance(context)
         viewModelScope.launch {
             repo.allServers.collect { list ->
@@ -197,9 +222,9 @@ class MainViewModel : ViewModel() {
                     }
                     _selectedServer.value = targetServer
 
-                    // Run one non-blocking startup probe in AUTO mode when tunnel is inactive.
+                    // Run one non-blocking startup probe in AUTO mode when tunnel is inactive and bypass is available.
                     val appCtx = appContext
-                    if (!hasRunStartupProbe && appCtx != null && _bypassMode.value == BypassMode.AUTO && !isTunnelActive()) {
+                    if (!hasRunStartupProbe && appCtx != null && _isWsBypassAvailable.value && _bypassMode.value == BypassMode.AUTO && !isTunnelActive()) {
                         hasRunStartupProbe = true
                         runNetworkProbe(appCtx, showOfferOnRestricted = false)
                     }
@@ -222,6 +247,7 @@ class MainViewModel : ViewModel() {
                 if (state is VpnState.Error && state != prevState) {
                     val appCtx = appContext
                     if (appCtx != null &&
+                        _isWsBypassAvailable.value &&
                         _bypassMode.value == BypassMode.AUTO &&
                         !_wsBypassEnabled.value &&
                         hasOpenConnectServer() &&
@@ -284,6 +310,7 @@ class MainViewModel : ViewModel() {
             }
             if (showOfferOnRestricted &&
                 result.state == NetworkEnvState.RESTRICTED &&
+                _isWsBypassAvailable.value &&
                 _bypassMode.value == BypassMode.AUTO &&
                 !_wsBypassEnabled.value &&
                 hasOpenConnectServer() &&
@@ -296,14 +323,14 @@ class MainViewModel : ViewModel() {
     }
 
     fun recheckNetworkEnvironment(context: Context) {
-        if (_bypassMode.value == BypassMode.AUTO && !isTunnelActive() && _servers.value.isNotEmpty()) {
+        if (_isWsBypassAvailable.value && _bypassMode.value == BypassMode.AUTO && !isTunnelActive() && _servers.value.isNotEmpty()) {
             declinedBypassForNetHandle = null
             runNetworkProbe(context.applicationContext, showOfferOnRestricted = false)
         }
     }
 
     private fun shouldOfferBypassFromCache(context: Context): Boolean {
-        if (_bypassMode.value != BypassMode.AUTO || _wsBypassEnabled.value) return false
+        if (!_isWsBypassAvailable.value || _bypassMode.value != BypassMode.AUTO || _wsBypassEnabled.value) return false
         if (!hasOpenConnectServer()) return false
         val currentHandle = NetworkAccessDetector.getActivePhysicalNetworkHandle(context)
         val cached = lastProbeResult ?: return false
@@ -313,6 +340,12 @@ class MainViewModel : ViewModel() {
     }
 
     fun acceptBypassOffer(context: Context, launchVpnPrepare: ((Intent) -> Unit)? = null) {
+        if (!_isWsBypassAvailable.value) {
+            pendingServerForOffer = null
+            _bypassOfferDialog.value = null
+            Toast.makeText(context, "Резервный канал недоступен для текущей подписки", Toast.LENGTH_SHORT).show()
+            return
+        }
         val targetCandidate = pendingServerForOffer ?: _selectedServer.value
         pendingServerForOffer = null
         _bypassOfferDialog.value = null
@@ -429,17 +462,20 @@ class MainViewModel : ViewModel() {
 
         updateEffectiveBypassFlag(reconnectIfActive = true, context = context)
 
-        if (mode == BypassMode.AUTO && !isTunnelActive() && _servers.value.isNotEmpty()) {
+        if (mode == BypassMode.AUTO && _isWsBypassAvailable.value && !isTunnelActive() && _servers.value.isNotEmpty()) {
             runNetworkProbe(context.applicationContext, showOfferOnRestricted = false)
-        } else if (mode != BypassMode.AUTO) {
+        } else if (mode != BypassMode.AUTO || !_isWsBypassAvailable.value) {
             probeJob?.cancel()
             _networkEnvState.value = NetworkEnvState.UNKNOWN
         }
     }
 
     private fun updateEffectiveBypassFlag(reconnectIfActive: Boolean, context: Context?) {
-        val enabled = (_bypassMode.value == BypassMode.ON) ||
-            (_bypassMode.value == BypassMode.AUTO && _bypassSessionActive.value)
+        val available = _isWsBypassAvailable.value
+        val enabled = available && (
+            (_bypassMode.value == BypassMode.ON) ||
+                (_bypassMode.value == BypassMode.AUTO && _bypassSessionActive.value)
+            )
         _wsBypassEnabled.value = enabled
 
         if (enabled) {
@@ -596,6 +632,15 @@ class MainViewModel : ViewModel() {
             }
         }
 
+        val wsCfg = SubscriptionManager.getInstance(context).getActiveWsBypassConfig()
+        val required = _bypassMode.value == BypassMode.ON
+        if (required && (!wsCfg.enabled || _selectedServer.value.protocol != VpnProtocol.OPENCONNECT)) {
+            Toast.makeText(context, "Для этого подключения недоступен обязательный резервный канал", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val effectiveWsBypass = required || (wsCfg.enabled && _wsBypassEnabled.value)
+        val effectiveAutoBypass = _bypassMode.value == BypassMode.AUTO
+
         val config = com.bobrdobr.vpn.routing.TunnelConfigAssembler.assemble(
             context = context,
             profile = _selectedServer.value,
@@ -603,12 +648,9 @@ class MainViewModel : ViewModel() {
             bypassSubnetsRaw = _bypassSubnets.value,
             fallbackDnsSelection = _selectedDns.value,
             killSwitchEnabled = _killSwitchEnabled.value,
-            wsBypassEnabled = _wsBypassEnabled.value,
-            autoBypassEnabled = (_bypassMode.value == BypassMode.AUTO),
-            wsUrl = DEFAULT_WS_BYPASS_URL,
-            wsAuthSecret = DEFAULT_WS_BYPASS_AUTH_SECRET,
-            wsMode = DEFAULT_WS_BYPASS_MODE,
-            wsPingIntervalSec = DEFAULT_WS_BYPASS_PING_SEC
+            wsBypassEnabled = effectiveWsBypass,
+            autoBypassEnabled = effectiveAutoBypass,
+            wsBypassConfig = wsCfg
         )
 
         VpnTunnelService.start(context, config)

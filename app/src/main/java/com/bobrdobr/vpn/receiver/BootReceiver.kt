@@ -74,7 +74,13 @@ class BootReceiver : BroadcastReceiver() {
                     } else {
                         com.bobrdobr.vpn.network.BypassMode.AUTO
                     }
-                    val wsBypassOn = (bypassMode == com.bobrdobr.vpn.network.BypassMode.ON)
+                    val wsCfg = subManager.getActiveWsBypassConfig()
+                    val wsBypassOn = wsCfg.enabled && (bypassMode == com.bobrdobr.vpn.network.BypassMode.ON)
+                    if (!wsCfg.enabled && bypassMode == com.bobrdobr.vpn.network.BypassMode.ON) {
+                        DebugLogger.w(TAG, "Boot connect skipped: required WS bypass unavailable")
+                        return@withTimeout
+                    }
+                    val autoBypassOn = bypassMode == com.bobrdobr.vpn.network.BypassMode.AUTO
                     val eligibleServers = if (wsBypassOn) {
                         servers.filter { it.protocol == org.bobrdobr.vpn.core.model.VpnProtocol.OPENCONNECT }
                     } else {
@@ -112,11 +118,8 @@ class BootReceiver : BroadcastReceiver() {
                         fallbackDnsSelection = selectedDns,
                         killSwitchEnabled = killSwitchEnabled,
                         wsBypassEnabled = wsBypassOn,
-                        autoBypassEnabled = (bypassMode == com.bobrdobr.vpn.network.BypassMode.AUTO),
-                        wsUrl = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_URL,
-                        wsAuthSecret = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_AUTH_SECRET,
-                        wsMode = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_MODE,
-                        wsPingIntervalSec = com.bobrdobr.vpn.ui.viewmodel.MainViewModel.DEFAULT_WS_BYPASS_PING_SEC
+                        autoBypassEnabled = autoBypassOn,
+                        wsBypassConfig = wsCfg
                     )
 
                     DebugLogger.i(TAG, "Auto-connecting to server '${targetServer.name}' on boot...")

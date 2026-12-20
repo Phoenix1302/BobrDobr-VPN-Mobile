@@ -813,3 +813,56 @@ func TestMaxRawChunkEnvelopeFits32KiB(t *testing.T) {
 		t.Fatalf("max data frame exceeds 32 KiB: payload=%d total=%d limit=%d", len(payload), totalFrame, ycMaxFrameBytes)
 	}
 }
+
+func TestStartValidationAndRawUTF8Secret(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	shortSecret := "short_123"
+	if _, err := Start(ctx, Config{
+		WSURL:      "wss://gw.example.com/ws",
+		AuthSecret: shortSecret,
+		Mode:       ModeYcApigw,
+	}); err == nil {
+		t.Fatalf("expected error for short auth_secret")
+	} else if strings.Contains(err.Error(), shortSecret) {
+		t.Fatalf("short secret leaked in error: %v", err)
+	}
+
+	if _, err := Start(ctx, Config{
+		WSURL:            "wss://gw.example.com/ws",
+		AuthSecret:       testSecret,
+		Mode:             ModeYcApigw,
+		MaxRawChunkBytes: 24576,
+	}); err == nil {
+		t.Fatalf("expected error when yc-apigw max_raw_chunk_bytes exceeds 22528")
+	}
+
+	rawShim, err := Start(ctx, Config{
+		WSURL:            "wss://gw.example.com/ws",
+		AuthSecret:       testSecret,
+		Mode:             ModeRawWS,
+		MaxRawChunkBytes: MaxRawWSChunkSize,
+		CoalesceWindow:   0,
+		MinWriteGap:      0,
+	})
+	if err != nil {
+		t.Fatalf("expected ws-rfc6455 Start to succeed with 32768 chunk and 0 pacing: %v", err)
+	}
+	_ = rawShim.Close()
+
+	// Verify HMAC uses raw UTF-8 bytes of a valid hex string (never hex-decoded).
+	hexStrSecret := "0123456789abcdef0123456789abcdef"
+	sid := "00112233445566778899aabb"
+	now := time.Unix(1700000000, 0)
+	tok, err := GenerateToken(hexStrSecret, sid, now)
+	if err != nil {
+		t.Fatalf("GenerateToken failed: %v", err)
+	}
+	parts := strings.Split(tok, ".")
+	macRaw := hmac.New(sha256.New, []byte(hexStrSecret))
+	macRaw.Write([]byte(sid + "|" + parts[0] + "|" + parts[1]))
+	if got, want := parts[2], hex.EncodeToString(macRaw.Sum(nil)); got != want {
+		t.Fatalf("HMAC mismatch for raw UTF-8 secret: got %s want %s", got, want)
+	}
+}

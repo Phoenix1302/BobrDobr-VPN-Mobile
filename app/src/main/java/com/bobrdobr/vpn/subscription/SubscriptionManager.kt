@@ -53,6 +53,7 @@ class SubscriptionManager private constructor(private val context: Context) {
         private const val KEY_CABINET_URL = "cabinet_url"
         private const val KEY_IS_FROZEN = "is_frozen"
         private const val KEY_LAST_SYNC = "last_sync"
+        private const val KEY_WS_BYPASS_CONFIG = "ws_bypass_config_v1"
 
         private const val USER_AGENT = "BobrDobr-VPN/1.1.0-pre (Android)"
         private const val TIMEOUT_MS = 15000
@@ -91,11 +92,16 @@ class SubscriptionManager private constructor(private val context: Context) {
         prefs.edit().putString(KEY_SUB_URL, url.trim()).apply()
     }
 
+    fun getActiveWsBypassConfig(): WsBypassConfig {
+        return _subscriptionInfo.value.wsBypass
+    }
+
     /**
-     * Clears active subscription and associated server profiles.
+     * Clears active subscription, encrypted WS bypass secret, and associated server profiles.
      */
     fun clearSubscription() {
         prefs.edit().clear().apply()
+        keystoreManager.deleteSecret(KEY_WS_BYPASS_CONFIG)
         serverRepository.clearSubscriptionServers()
         _subscriptionInfo.value = SubscriptionInfo()
     }
@@ -116,19 +122,23 @@ class SubscriptionManager private constructor(private val context: Context) {
         while (attempt <= maxRetries) {
             var connection: HttpURLConnection? = null
             try {
-                DebugLogger.d(TAG, "Requesting subscription from: $normalizedUrl (attempt ${attempt + 1}/${maxRetries + 1})")
+                val redactedUrl = redactSubscriptionUrl(normalizedUrl)
+                DebugLogger.d(TAG, "Requesting subscription from: $redactedUrl (attempt ${attempt + 1}/${maxRetries + 1})")
                 val urlObj = URL(normalizedUrl)
                 connection = (urlObj.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = TIMEOUT_MS
                     readTimeout = TIMEOUT_MS
                     instanceFollowRedirects = true
+                    useCaches = false
+                    setRequestProperty("Cache-Control", "no-cache")
+                    setRequestProperty("Pragma", "no-cache")
                     setRequestProperty("User-Agent", USER_AGENT)
                     setRequestProperty("Accept", "application/json, text/plain, */*")
                 }
 
                 val responseCode = connection.responseCode
-                DebugLogger.d(TAG, "HTTP Response Code: $responseCode from $normalizedUrl")
+                DebugLogger.d(TAG, "HTTP Response Code: $responseCode from $redactedUrl")
 
                 when (responseCode) {
                     HttpURLConnection.HTTP_OK -> {
@@ -250,7 +260,9 @@ class SubscriptionManager private constructor(private val context: Context) {
             hasSubscription = true,
             url = url,
             status = SubscriptionStatus.InvalidToken,
-            isActive = false
+            isActive = false,
+            wsBypass = WsBypassConfig(enabled = false),
+            wsBypassError = null
         )
         _subscriptionInfo.value = updated
         persistSubscription(updated, url)
@@ -269,7 +281,9 @@ class SubscriptionManager private constructor(private val context: Context) {
             url = url,
             status = status,
             isFrozen = if (isBlocked) 2 else 1,
-            isActive = false
+            isActive = false,
+            wsBypass = WsBypassConfig(enabled = false),
+            wsBypassError = null
         )
         _subscriptionInfo.value = updated
         persistSubscription(updated, url)
@@ -362,6 +376,15 @@ class SubscriptionManager private constructor(private val context: Context) {
             .putLong(KEY_LAST_SYNC, info.lastSyncTime)
             .apply()
 
+        // Respect Cache-Control: no-store — overwrite or wipe WS bypass config in Keystore on every sync.
+        if (info.wsBypass.enabled && !info.isAccountBlocked && !info.isSubscriptionExpired) {
+            keystoreManager.saveSecret(KEY_WS_BYPASS_CONFIG, info.wsBypass.toStorageJson())
+            DebugLogger.i(TAG, "WS bypass config updated in secure storage: ${info.wsBypass}")
+        } else {
+            keystoreManager.deleteSecret(KEY_WS_BYPASS_CONFIG)
+            DebugLogger.i(TAG, "WS bypass config cleared from secure storage (enabled=${info.wsBypass.enabled})")
+        }
+
         // Securely store parsed tunnel configs via KeystoreManager
         for (profile in info.profiles) {
             try {
@@ -422,6 +445,7 @@ class SubscriptionManager private constructor(private val context: Context) {
         }
 
         val cachedProfiles = serverRepository.getSubscriptionServers().map { it.toSubscriptionProfile() }
+        val cachedWsBypass = WsBypassConfig.fromStorageJson(keystoreManager.getSecret(KEY_WS_BYPASS_CONFIG))
 
         return SubscriptionInfo(
             hasSubscription = true,
@@ -437,6 +461,7 @@ class SubscriptionManager private constructor(private val context: Context) {
             isFrozen = isFrozen,
             isActive = (status is SubscriptionStatus.Active) && isFrozen == 0,
             profiles = cachedProfiles,
+            wsBypass = cachedWsBypass,
             lastSyncTime = lastSync
         )
     }
@@ -481,6 +506,25 @@ class SubscriptionManager private constructor(private val context: Context) {
             trimmed = "https://$trimmed"
         }
         return trimmed
+    }
+
+    private fun redactSubscriptionUrl(rawUrl: String): String {
+        return try {
+            val uri = java.net.URI(rawUrl)
+            val scheme = uri.scheme ?: "https"
+            val host = uri.host ?: return "<redacted>"
+            val port = if (uri.port > 0) ":${uri.port}" else ""
+            val path = uri.path.orEmpty()
+            val redactedPath = when {
+                path.contains("/api/v1/sub/") -> path.substringBefore("/api/v1/sub/") + "/api/v1/sub/<redacted>"
+                path.contains("/sub/") -> path.substringBefore("/sub/") + "/sub/<redacted>"
+                path.isNotBlank() -> "/<redacted>"
+                else -> ""
+            }
+            "$scheme://$host$port$redactedPath"
+        } catch (_: Exception) {
+            "<redacted>"
+        }
     }
 
     /**
