@@ -340,7 +340,7 @@ func TestShimFragmentationChunkingPingRotateAndSecretHygiene(t *testing.T) {
 		t.Fatalf("reassembled payload mismatch")
 	}
 
-	// 2. Write 60,000 bytes (must be chunked strictly <= 24,576 bytes each).
+	// 2. Write 60,000 bytes (must be chunked strictly <= MaxRawChunkSize bytes each).
 	outbound := bytes.Repeat([]byte("C"), 60000)
 	if _, err := localConn.Write(outbound); err != nil {
 		t.Fatalf("failed writing outbound bytes: %v", err)
@@ -789,5 +789,27 @@ func TestHandshakeErrorIncludesResponseBody(t *testing.T) {
 	}
 	if !strings.Contains(hsErr.Status, "invalid_signature_body") {
 		t.Fatalf("expected response body preview in HandshakeError.Status, got %q", hsErr.Status)
+	}
+}
+
+func TestMaxRawChunkEnvelopeFits32KiB(t *testing.T) {
+	const ycMaxFrameBytes = 32768
+	const wsMaskedHeaderBytes = 8 // 2-byte base + 2-byte 16-bit len + 4-byte mask key
+
+	raw := bytes.Repeat([]byte{0xAB}, MaxRawChunkSize)
+	env := Envelope{
+		Type: "data",
+		SID:  strings.Repeat("a", 24),
+		Seq:  ^uint64(0),
+		Ack:  ^uint64(0),
+		Data: base64.StdEncoding.EncodeToString(raw),
+	}
+	payload, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	totalFrame := len(payload) + wsMaskedHeaderBytes
+	if totalFrame > ycMaxFrameBytes {
+		t.Fatalf("max data frame exceeds 32 KiB: payload=%d total=%d limit=%d", len(payload), totalFrame, ycMaxFrameBytes)
 	}
 }

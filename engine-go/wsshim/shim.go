@@ -17,13 +17,14 @@ import (
 )
 
 const (
-	// ModeYcApigw wraps raw TCP chunks in JSON text frames with Base64 payload <= 24,576 raw bytes.
+	// ModeYcApigw wraps raw TCP chunks in JSON text frames sized to fit YC API Gateway's 32 KiB frame limit.
 	ModeYcApigw = "yc-apigw"
 	// ModeRawWS transmits raw TCP bytes directly in RFC 6455 binary frames (opcode 0x2).
 	ModeRawWS = "ws-rfc6455"
 
-	// MaxRawChunkSize guarantees base64(chunk) <= 32,768 bytes (24576 * 4 / 3 == 32768).
-	MaxRawChunkSize = 24576
+	// MaxRawChunkSize leaves headroom under YC API Gateway's 32,768-byte frame limit
+	// after base64 expansion (ceil(22528/3)*4 == 30,040 B), JSON envelope (~107 B max), and WS header (8 B).
+	MaxRawChunkSize = 22528
 
 	// DefaultPingInterval keeps Yandex Cloud API Gateway idle connections alive (< 10 min limit).
 	DefaultPingInterval = 35 * time.Second
@@ -812,7 +813,7 @@ func (sess *wsSession) txLoop() {
 		return
 	}
 
-	// yc-apigw mode: coalesce small outbound TCP chunks in a ~5 ms window up to MaxRawChunkSize (24,576 B).
+	// yc-apigw mode: coalesce small outbound TCP chunks in a ~5 ms window up to MaxRawChunkSize (22,528 B).
 	type readResult struct {
 		data []byte
 		err  error
