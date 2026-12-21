@@ -96,7 +96,10 @@ func (s *wsSession) scheduleAck(now time.Time, immediate bool) {
 func (s *wsSession) canSend() bool { return s.probeUntil.IsZero() && s.dialCancel == nil }
 
 func (s *wsSession) canClose() bool {
-	return s.localEOF && s.tx.base == s.tx.end() && s.rxAck == s.rx.ready
+	// A local FIN ends uploads only. Bytes beyond a hole still belong to
+	// the reader: allow SR1 or replay to finish before closing the bridge.
+	return s.localEOF && s.tx.base == s.tx.end() && s.rxAck == s.rx.ready &&
+		!s.rx.inFlight && len(s.rx.future) == 0 && len(s.rx.waiting.data) == 0
 }
 
 // Dispatch at most one write per socket. Keep reading bridge events during
