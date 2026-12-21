@@ -48,7 +48,7 @@ type wsSession struct {
 	delivery                      chan localWrite
 	draining                      bool
 	gapAt                         time.Time
-	gapReplay                     bool
+	replayTo                      uint64 // exclusive end of known out-of-order data at resume; zero outside replay
 	sr                            selectiveRepair
 
 	tx                  txWindow

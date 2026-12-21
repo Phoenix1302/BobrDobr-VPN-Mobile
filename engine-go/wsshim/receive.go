@@ -160,8 +160,12 @@ func (s *wsSession) admit(seq uint64, raw []byte) error {
 			if len(q.future) == 0 {
 				q.future = nil
 			}
-			s.gapAt = time.Time{}
-			s.gapReplay = false
+			// A replay can span several holes. Do not rearm SR1 or replace
+			// the replay deadline when just the first one closes.
+			if q.ready >= s.replayTo {
+				s.gapAt = time.Time{}
+				s.replayTo = 0
+			}
 		}
 	} else {
 		if first == last {
@@ -177,7 +181,7 @@ func (s *wsSession) admit(seq uint64, raw []byte) error {
 		q.future[first] = merged
 		s.rxOooCount++
 	}
-	if len(q.future) > 0 && s.conn != nil && !s.gapReplay {
+	if len(q.future) > 0 && s.conn != nil && s.replayTo == 0 {
 		if s.gapAt.IsZero() {
 			now := time.Now()
 			s.gapAt = now.Add(s.shim.cfg.gapTimeout)

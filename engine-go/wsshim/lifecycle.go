@@ -22,7 +22,7 @@ type selectiveRepair struct {
 }
 
 func (s *wsSession) repairDeadline() time.Time {
-	if !s.sr.enabled || s.conn == nil || !s.canSend() || s.gapReplay || s.gapAt.IsZero() || s.rx.firstGap() == (rxRange{}) {
+	if !s.sr.enabled || s.conn == nil || !s.canSend() || s.replayTo != 0 || s.gapAt.IsZero() || s.rx.firstGap() == (rxRange{}) {
 		return time.Time{}
 	}
 	return s.sr.next
@@ -91,7 +91,7 @@ func (s *wsSession) blocked() bool {
 }
 
 func (s *wsSession) rotate() {
-	if s.dialCancel != nil || s.conn == nil || s.blocked() || !s.probeUntil.IsZero() || s.gapReplay {
+	if s.dialCancel != nil || s.conn == nil || s.blocked() || !s.probeUntil.IsZero() || s.replayTo != 0 {
 		return
 	}
 	// Keep reading the old socket until CONNECT commits. Pause dispatch so
@@ -198,9 +198,13 @@ func (s *wsSession) install(c *wsConn, resume bool, ack uint64) {
 		if ack < s.rxAck {
 			s.scheduleAck(now, true)
 		}
-		if len(s.rx.future) > 0 && !s.gapReplay {
-			s.gapReplay = true
-			s.gapAt = minTime(s.recoverUntil, now.Add(cfg.replayTimeout))
+		if n := len(s.rx.future); n > 0 {
+			// Freeze the known suffix per connection. Another handoff must
+			// not extend the current recovery budget.
+			if s.replayTo == 0 {
+				s.gapAt = minTime(s.recoverUntil, now.Add(cfg.replayTimeout))
+			}
+			s.replayTo = s.rx.future[n-1].end
 		}
 		if ack == 0 && (s.tx.sent != 0 || s.rx.highest() != 0) {
 			s.ping = true
@@ -228,7 +232,7 @@ func minTime(a, b time.Time) time.Time {
 
 func (s *wsSession) checkProgress(now time.Time) error {
 	if due(now, s.gapAt) {
-		if s.gapReplay {
+		if s.replayTo != 0 {
 			return s.fail(fmt.Errorf("WS shim replay did not close RX gap (ack=%d)", s.rxAck))
 		}
 		s.gapAt = time.Time{}
