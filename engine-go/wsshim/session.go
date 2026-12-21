@@ -15,17 +15,18 @@ import (
 // lifecycleLoop is the sole owner of stream state. Socket workers only return
 // results tagged with the socket itself (a unique generation, never reused).
 type wsSession struct {
-	shim    *Shim
-	tcpConn net.Conn
-	sid     string
-	tunnel  Tunnel
-	ctx     context.Context
-	cancel  context.CancelFunc
-	workers sync.WaitGroup
-	local   chan localRead
-	reads   chan wsRead
-	writes  chan wsWrite
-	dials   chan dialResult
+	shim       *Shim
+	tcpConn    net.Conn
+	sid        string
+	tunnel     Tunnel
+	ctx        context.Context
+	cancel     context.CancelFunc
+	workers    sync.WaitGroup
+	local      chan localRead
+	localTaken chan struct{}
+	reads      chan wsRead
+	writes     chan wsWrite
+	dials      chan dialResult
 
 	conn                    *wsConn
 	dialCancel              context.CancelFunc
@@ -36,12 +37,16 @@ type wsSession struct {
 	ping, pong              bool
 	rotateAt, pingAt, ackAt time.Time
 	lastAckSent             uint64
+	stagedAck               uint64
+	writeAt                 time.Time
 	rejected                *HandshakeError
 	rejectedAt              uint64
 
 	rxAck, rxOooCount, rxDupCount uint64
-	rxPending                     map[uint64][]byte
-	rxPendingBytes                int
+	rx                            rxQueue
+	toLocal                       chan []byte
+	delivery                      chan localWrite
+	draining                      bool
 	gapAt                         time.Time
 	gapReplay                     bool
 
@@ -74,16 +79,18 @@ type wsWrite struct {
 func newWsSession(shim *Shim, tcpConn net.Conn, sid string) *wsSession {
 	ctx, cancel := context.WithCancel(shim.ctx)
 	s := &wsSession{
-		shim:      shim,
-		tcpConn:   tcpConn,
-		sid:       sid,
-		ctx:       ctx,
-		cancel:    cancel,
-		rxPending: make(map[uint64][]byte),
-		local:     make(chan localRead),
-		reads:     make(chan wsRead),
-		writes:    make(chan wsWrite),
-		dials:     make(chan dialResult),
+		shim:       shim,
+		tcpConn:    tcpConn,
+		sid:        sid,
+		ctx:        ctx,
+		cancel:     cancel,
+		toLocal:    make(chan []byte),
+		delivery:   make(chan localWrite),
+		local:      make(chan localRead),
+		localTaken: make(chan struct{}, 1),
+		reads:      make(chan wsRead),
+		writes:     make(chan wsWrite),
+		dials:      make(chan dialResult),
 	}
 	if shim.cfg.Mode == ModeYcApigw {
 		s.tunnel.move = make(chan struct{}, 1)
@@ -96,7 +103,7 @@ func (s *wsSession) run() {
 	defer stop()
 	err := s.lifecycleLoop()
 	stats := fmt.Sprintf("tx_bytes=%d, rx_bytes=%d, seq=%d, ack=%d, tx_acked=%d, ooo=%d, dup=%d, pending_chunks=%d, pending_bytes=%d",
-		s.tx.end(), s.rxAck, s.tx.end(), s.rxAck, s.tx.base, s.rxOooCount, s.rxDupCount, len(s.rxPending), s.rxPendingBytes)
+		s.tx.end(), s.rxAck, s.tx.end(), s.rxAck, s.tx.base, s.rxOooCount, s.rxDupCount, len(s.rx.future), s.rx.pendingBytes(s.rxAck))
 	result := &streamResult{stats: stats, closedLocally: s.closedLocally}
 	if err != nil && s.ctx.Err() == nil {
 		result.reason = err.Error()
@@ -140,11 +147,15 @@ func (s *wsSession) readLoop(c *wsConn) {
 func (s *wsSession) readLocal() {
 	defer s.workers.Done()
 	cfg := s.shim.cfg
+	var previous time.Time
+	buf := make([]byte, cfg.MaxRawChunkBytes)
 	for s.ctx.Err() == nil {
-		buf := make([]byte, cfg.MaxRawChunkBytes)
 		n, err := s.tcpConn.Read(buf)
-		if cfg.Mode == ModeYcApigw && err == nil && n < len(buf) {
-			_ = s.tcpConn.SetReadDeadline(time.Now().Add(cfg.CoalesceWindow))
+		now := time.Now()
+		// An isolated write should not wait for bytes that may only arrive
+		// after the remote reply. Batch a burst, using one fixed deadline.
+		if cfg.Mode == ModeYcApigw && err == nil && n < len(buf) && now.Sub(previous) < cfg.MinWriteGap+cfg.CoalesceWindow {
+			_ = s.tcpConn.SetReadDeadline(now.Add(cfg.CoalesceWindow))
 			var extra int
 			extra, err = io.ReadFull(s.tcpConn, buf[n:])
 			n += extra
@@ -155,12 +166,19 @@ func (s *wsSession) readLocal() {
 				err = io.EOF
 			}
 		}
+		previous = time.Now()
 		select {
 		case s.local <- localRead{buf[:n], err}:
 		case <-s.ctx.Done():
 			return
 		}
 		if err != nil {
+			return
+		}
+		// tx.append owns a copy before the read buffer can be reused.
+		select {
+		case <-s.localTaken:
+		case <-s.ctx.Done():
 			return
 		}
 	}
@@ -192,7 +210,7 @@ func (s *wsSession) receive(r wsRead) error {
 		return s.reconnect()
 	}
 	if s.shim.cfg.Mode == ModeRawWS && r.opcode == opBinary {
-		return s.writeAllTCP(r.data)
+		return s.writeTCP(r.data).err
 	}
 	if r.opcode != opText {
 		return s.fail(errors.New("WS shim unexpected frame type"))
@@ -222,36 +240,27 @@ func (s *wsSession) receive(r wsRead) error {
 	}
 	switch env.Type {
 	case "data":
-		before := s.rxAck
-		if err := s.handleRxData(*env.Seq, raw); err != nil {
+		if s.shim.cfg.Mode != ModeYcApigw {
+			// Binary mode normally uses only binary messages. Preserve the
+			// previous handling of in-order text data from legacy peers.
+			return s.receiveLegacyData(*env.Seq, raw)
+		}
+		if err := s.admit(*env.Seq, raw); err != nil {
 			return s.fail(err)
-		}
-		if s.rxAck != before {
-			s.gapAt = time.Time{}
-			s.gapReplay = false
-			if s.dialCancel == nil {
-				s.recoverUntil = time.Time{}
-			}
-			if s.ackAt.IsZero() && s.shim.cfg.Mode == ModeYcApigw {
-				s.ackAt = time.Now().Add(150 * time.Millisecond)
-			}
-		}
-		if len(s.rxPending) > 0 && s.gapAt.IsZero() {
-			s.gapAt = time.Now().Add(s.shim.cfg.gapTimeout)
 		}
 	case "ping":
 		s.pong = true
 	case "pong":
-		if s.dialCancel == nil && len(s.rxPending) == 0 && s.tx.base == s.tx.sent {
+		if s.dialCancel == nil && len(s.rx.future) == 0 && s.tx.base == s.tx.sent {
 			s.recoverUntil = time.Time{}
 		}
 	case "rotate":
 		s.rotate()
 	case "close":
 		if env.Code == 1002 || env.Code == 1009 {
-			return fmt.Errorf("WS shim protocol close (code=%d pending_chunks=%d)", env.Code, len(s.rxPending))
+			return fmt.Errorf("WS shim protocol close (code=%d pending_chunks=%d)", env.Code, len(s.rx.future))
 		}
-		if len(s.rxPending) > 0 || (env.Seq != nil && *env.Seq > s.rxAck) {
+		if len(s.rx.future) > 0 || (env.Seq != nil && *env.Seq > s.rx.ready) {
 			return s.fail(fmt.Errorf("WS shim close with RX gap (code=%d ack=%d)", env.Code, s.rxAck))
 		}
 		switch env.Code {
@@ -259,7 +268,10 @@ func (s *wsSession) receive(r wsRead) error {
 			if s.tx.base < s.tx.end() && s.shim.cfg.Mode == ModeYcApigw {
 				return s.fail(errors.New("WS shim close with unconfirmed TX bytes"))
 			}
-			return io.EOF
+			s.draining = s.rxAck < s.rx.ready
+			if !s.draining {
+				return io.EOF
+			}
 		case 1011, 1012:
 			return s.fail(fmt.Errorf("WS shim upstream session ended (code=%d)", env.Code))
 		default:

@@ -477,7 +477,7 @@ func TestCoalescingAndWritePacing(t *testing.T) {
 			t.Fatalf("write failed: %v", err)
 		}
 	}
-	// Also send 50,000 bytes to force multiple consecutive full chunks and verify >= 8ms spacing.
+	// Also send 50,000 bytes to force multiple consecutive full chunks and verify configured spacing.
 	if _, err := localConn.Write(bytes.Repeat([]byte("X"), 50000)); err != nil {
 		t.Fatalf("large write failed: %v", err)
 	}
@@ -503,7 +503,7 @@ func TestCoalescingAndWritePacing(t *testing.T) {
 	if len(frameTimes) > 1 {
 		totalSpan := frameTimes[len(frameTimes)-1].Sub(frameTimes[0])
 		// Receiver-side timestamps can absorb slight scheduling jitter on the first frame;
-		// allow a 2ms tolerance below the nominal (N-1)*8ms spacing.
+		// allow 3ms below the nominal span.
 		minExpected := time.Duration(len(frameTimes)-1)*DefaultMinWriteGap - 3*time.Millisecond
 		if totalSpan < minExpected {
 			t.Fatalf("consecutive WS frames sent too fast overall: %d frames in %v (expected >= %v)", len(frameTimes), totalSpan, minExpected)

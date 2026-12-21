@@ -351,7 +351,10 @@ func (c *wsConn) WriteFrame(opcode byte, payload []byte) error {
 		writeTimeout = 500 * time.Millisecond
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-	_, err := c.conn.Write(frame)
+	nWritten, err := c.conn.Write(frame)
+	if err == nil && nWritten != len(frame) {
+		return io.ErrShortWrite
+	}
 	if err == nil && opcode != opClose {
 		c.lastWriteAt = time.Now()
 	}
@@ -504,12 +507,7 @@ func (c *wsConn) ReadMessage(readTimeout time.Duration) (byte, []byte, error) {
 			}
 			fragBuf.Write(payload)
 			if fin {
-				out := make([]byte, fragBuf.Len())
-				copy(out, fragBuf.Bytes())
-				op := fragOpcode
-				inFrag = false
-				fragBuf.Reset()
-				return op, out, nil
+				return fragOpcode, fragBuf.Bytes(), nil
 			}
 
 		default:

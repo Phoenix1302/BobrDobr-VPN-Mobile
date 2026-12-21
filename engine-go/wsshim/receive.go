@@ -1,0 +1,240 @@
+package wsshim
+
+import (
+	"fmt"
+	"io"
+	"time"
+)
+
+type rxRange struct{ start, end uint64 }
+
+type rxChunk struct {
+	seq  uint64
+	data []byte
+}
+
+// The owner stores both the contiguous queue and reordered data in a single
+// bounded byte ring. The local writer borrows a slice of the contiguous prefix;
+// admission never overwrites that prefix until the writer reports completion.
+// Gaps are described by sorted, disjoint ranges beyond ready, with no payload
+// copies for duplicates. One receive message can wait outside the ring.
+type rxQueue struct {
+	ring     []byte
+	ready    uint64
+	future   []rxRange
+	waiting  rxChunk
+	gapAckTo uint64
+	inFlight bool
+}
+
+func (q *rxQueue) pendingBytes(ack uint64) int {
+	n := int(q.ready-ack) + len(q.waiting.data)
+	for _, r := range q.future {
+		n += int(r.end - r.start)
+	}
+	return n
+}
+
+func (s *wsSession) nextLocal() []byte {
+	if s.rx.inFlight || s.rxAck == s.rx.ready {
+		return nil
+	}
+	start := int(s.rxAck % uint64(len(s.rx.ring)))
+	size := min(int(s.rx.ready-s.rxAck), len(s.rx.ring)-start, MaxRawChunkSize)
+	return s.rx.ring[start : start+size]
+}
+
+func (s *wsSession) receiveLegacyData(seq uint64, raw []byte) error {
+	if err := s.admit(seq, raw); err != nil {
+		return err
+	}
+	for s.rxAck < s.rx.ready {
+		if err := s.delivered(s.writeTCP(s.nextLocal())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (q *rxQueue) highest() uint64 {
+	end := q.ready
+	if n := len(q.future); n > 0 {
+		end = q.future[n-1].end
+	}
+	return max(end, q.waiting.seq+uint64(len(q.waiting.data)))
+}
+
+func (q *rxQueue) copyIn(seq uint64, data []byte) {
+	if q.ring == nil {
+		q.ring = make([]byte, DefaultMaxRxReorderBytes)
+	}
+	pos := int(seq % uint64(len(q.ring)))
+	n := copy(q.ring[pos:], data)
+	copy(q.ring, data[n:])
+}
+
+// admit preserves bytes already in the ring. At most one suffix waits for
+// space; not granting the next WS read propagates backpressure without
+// blocking the owner. The server's 384 KiB byte window fits entirely in the
+// ring, so normal YC ping/rotate traffic can still be read when TCP is paused.
+func (s *wsSession) admit(seq uint64, raw []byte) error {
+	q := &s.rx
+	end := seq + uint64(len(raw))
+	if end < seq {
+		return fmt.Errorf("WS shim RX seq overflow")
+	}
+	if end <= q.ready {
+		s.rxDupCount++
+		return nil
+	}
+	if seq < q.ready {
+		raw = raw[q.ready-seq:]
+		seq = q.ready
+		s.rxDupCount++
+	}
+	if seq-q.ready > DefaultMaxRxLookahead {
+		return fmt.Errorf("WS shim RX gap exceeded lookahead (seq=%d, ready=%d)", seq, q.ready)
+	}
+	space := uint64(DefaultMaxRxReorderBytes) - min(seq-s.rxAck, uint64(DefaultMaxRxReorderBytes))
+	if uint64(len(raw)) > space {
+		// A future range outside the ring cannot be parked if it requires
+		// frames behind it to make space. Reject that invalid lookahead.
+		if seq > q.ready && end-q.ready > DefaultMaxRxReorderBytes {
+			return fmt.Errorf("WS shim RX range exceeded lookahead")
+		}
+		if seq > q.ready {
+			q.waiting = rxChunk{seq, raw}
+			return nil
+		}
+		q.waiting = rxChunk{seq + space, raw[space:]}
+		raw = raw[:space]
+		end = seq + space
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+
+	// Find the ranges touching this frame; copy only previously unseen holes.
+	first := 0
+	for first < len(q.future) && q.future[first].end < seq {
+		first++
+	}
+	last, cursor := first, seq
+	for last < len(q.future) && q.future[last].start <= end {
+		r := q.future[last]
+		if cursor < r.start {
+			q.copyIn(cursor, raw[cursor-seq:r.start-seq])
+		}
+		cursor = max(cursor, r.end)
+		last++
+	}
+	if cursor < end {
+		q.copyIn(cursor, raw[cursor-seq:])
+	}
+	merged := rxRange{seq, max(end, cursor)}
+	if first < last {
+		merged.start = min(seq, q.future[first].start)
+		if last == first+1 && merged == q.future[first] {
+			s.rxDupCount++
+			return nil
+		}
+	}
+	if merged.start == q.ready {
+		q.ready = merged.end
+		if last > 0 {
+			q.gapAckTo = q.ready
+			q.future = q.future[last:]
+			if len(q.future) == 0 {
+				q.future = nil
+			}
+			s.gapAt = time.Time{}
+			s.gapReplay = false
+		}
+	} else {
+		if first == last {
+			if len(q.future) == DefaultMaxRxReorderChunks {
+				return fmt.Errorf("WS shim RX reorder range limit exceeded")
+			}
+			q.future = append(q.future, rxRange{})
+			copy(q.future[first+1:], q.future[first:])
+		} else {
+			copy(q.future[first+1:], q.future[last:])
+			q.future = q.future[:len(q.future)-(last-first-1)]
+		}
+		q.future[first] = merged
+		s.rxOooCount++
+	}
+	if len(q.future) > 0 && s.gapAt.IsZero() && s.conn != nil {
+		s.gapAt = time.Now().Add(s.shim.cfg.gapTimeout)
+	}
+	return nil
+}
+
+type localWrite struct {
+	n   int
+	err error
+}
+
+func (s *wsSession) writeLocal() {
+	defer s.workers.Done()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case data := <-s.toLocal:
+			result := s.writeTCP(data)
+			select {
+			case s.delivery <- result:
+			case <-s.ctx.Done():
+				return
+			}
+			if result.err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *wsSession) writeTCP(data []byte) (result localWrite) {
+	_ = s.tcpConn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	for result.n < len(data) {
+		n, err := s.tcpConn.Write(data[result.n:])
+		result.n += n
+		if err != nil {
+			result.err = err
+			break
+		}
+		if n == 0 {
+			result.err = io.ErrNoProgress
+			break
+		}
+	}
+	return result
+}
+
+func (s *wsSession) delivered(w localWrite) error {
+	s.rx.inFlight = false
+	if w.n > 0 {
+		s.rxAck += uint64(w.n)
+		now := time.Now()
+		immediate := s.rx.gapAckTo != 0 && s.rxAck >= s.rx.gapAckTo
+		if immediate {
+			s.rx.gapAckTo = 0
+		}
+		if s.shim.cfg.Mode == ModeYcApigw {
+			s.scheduleAck(now, immediate)
+		}
+		if s.dialCancel == nil && len(s.rx.future) == 0 && s.probeUntil.IsZero() {
+			s.recoverUntil = time.Time{}
+		}
+	}
+	if w.err != nil {
+		return s.fail(fmt.Errorf("WS shim local TCP write error: %w", w.err))
+	}
+	if len(s.rx.waiting.data) != 0 {
+		waiting := s.rx.waiting
+		s.rx.waiting = rxChunk{}
+		return s.admit(waiting.seq, waiting.data)
+	}
+	return nil
+}

@@ -50,24 +50,44 @@ func (s *wsSession) acceptAck(env incoming) error {
 		if ack == 0 && (env.Seq == nil || *env.Seq == 0) {
 			return s.fail(errors.New("WS shim cannot distinguish a new upstream from the previous stream at offset zero"))
 		}
-		if env.Seq != nil && *env.Seq < s.rxAck {
-			return s.fail(errors.New("WS shim resumed upstream lost delivered RX history"))
-		}
-		for seq, data := range s.rxPending {
-			if env.Seq != nil && *env.Seq < seq+uint64(len(data)) {
-				return s.fail(errors.New("WS shim resumed upstream lost RX history"))
-			}
+		if env.Seq != nil && *env.Seq < s.rx.highest() {
+			return s.fail(errors.New("WS shim resumed upstream lost RX history"))
 		}
 		s.probeUntil = time.Time{}
 	}
 	if s.tx.confirm(ack) {
 		s.stallAt = time.Time{}
 		s.stallProbe = false
-		if s.dialCancel == nil && len(s.rxPending) == 0 {
+		if s.dialCancel == nil && len(s.rx.future) == 0 {
 			s.recoverUntil = time.Time{}
 		}
 	}
 	return nil
+}
+
+const ackThreshold = 64 * 1024
+
+func (s *wsSession) scheduleAck(now time.Time, immediate bool) {
+	// An in-flight snapshot can cover the preceding tail. Its failure
+	// triggers CONNECT using the actual delivered position, never stagedAck.
+	base := s.lastAckSent
+	if s.busy {
+		base = s.stagedAck
+	}
+	if s.rxAck <= base {
+		return
+	}
+	if immediate || s.rxAck-base >= ackThreshold {
+		s.ackAt = minTime(s.ackAt, now)
+	} else if s.ackAt.IsZero() {
+		s.ackAt = now.Add(s.shim.cfg.ackDelay)
+	}
+}
+
+func (s *wsSession) canSend() bool { return s.probeUntil.IsZero() && s.dialCancel == nil }
+
+func (s *wsSession) canClose() bool {
+	return s.localEOF && s.tx.base == s.tx.end() && s.rxAck == s.rx.ready
 }
 
 // Dispatch at most one write per socket. Keep reading bridge events during
@@ -76,7 +96,18 @@ func (s *wsSession) dispatch(now time.Time) {
 	if s.conn == nil || s.busy {
 		return
 	}
+	// Defer choosing the frame until pacing permits it, so a pong can
+	// overtake unsent data and we piggyback the latest delivered position.
+	if !s.writeAt.IsZero() {
+		if now.Before(s.writeAt) {
+			return
+		}
+		s.writeAt = time.Time{}
+	}
 	w := wsWrite{conn: s.conn, ack: s.rxAck}
+	if !s.probeUntil.IsZero() {
+		w.ack = s.lastAckSent
+	}
 	seq := s.tx.cursor
 	var data []byte
 	switch {
@@ -87,22 +118,24 @@ func (s *wsSession) dispatch(now time.Time) {
 		w.kind = "ping"
 		s.ping = false
 		s.pingAt = now.Add(s.shim.cfg.PingInterval)
-	case due(now, s.ackAt) && s.lastAckSent < s.rxAck:
-		w.kind = "ack"
-	case !s.probeUntil.IsZero() || s.dialCancel != nil:
-		return
-	case seq < s.tx.end():
+	case seq < s.tx.end() && s.canSend():
 		w.kind = "data"
 		data = s.tx.pending[seq-s.tx.base:]
 		data = data[:min(len(data), s.shim.cfg.MaxRawChunkBytes)]
 		w.end = seq + uint64(len(data))
 		s.tx.sent = max(s.tx.sent, w.end)
-	case s.localEOF && s.tx.base == s.tx.end():
+	case due(now, s.ackAt) && s.lastAckSent < s.rxAck && s.probeUntil.IsZero():
+		w.kind = "ack"
+	case s.canSend() && s.canClose():
 		w.kind = "close"
 	default:
 		return
 	}
 	s.busy = true
+	s.stagedAck = w.ack
+	if w.ack == s.rxAck {
+		s.ackAt = time.Time{}
+	}
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
@@ -145,12 +178,12 @@ func (s *wsSession) written(w wsWrite) error {
 		return nil
 	}
 	s.busy = false
+	if w.err != nil {
+		return s.reconnect()
+	}
 	if w.kind == "close" {
 		s.closedLocally = true
 		return io.EOF
-	}
-	if w.err != nil {
-		return s.reconnect()
 	}
 	if w.kind == "data" {
 		s.tx.cursor = max(s.tx.cursor, w.end)
@@ -160,6 +193,9 @@ func (s *wsSession) written(w wsWrite) error {
 		}
 	}
 	s.lastAckSent = w.ack
+	if s.shim.cfg.Mode == ModeYcApigw {
+		s.writeAt = time.Now().Add(s.shim.cfg.MinWriteGap)
+	}
 	if w.ack == s.rxAck {
 		s.ackAt = time.Time{}
 	}

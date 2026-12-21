@@ -180,7 +180,11 @@ func TestGapRecovery(t *testing.T) {
 			q.data(6, "ghi")
 			q.data(9, "j")
 			g.expectLocal("defghij")
-			if q.read("ack").Ack != 10 {
+			ack := q.read("ack").Ack
+			if ack == 9 { // immediate gap ACK can precede the final byte
+				ack = q.read("ack").Ack
+			}
+			if ack != 10 {
 				t.Fatal("bad cumulative ACK")
 			}
 			q.send(Envelope{Type: "close", Code: 1000, Seq: 10})
@@ -533,7 +537,7 @@ func TestDelayedAckAndPiggyback(t *testing.T) {
 			if p.read(kind).Ack != 4 {
 				t.Fatal("wrong cumulative ACK")
 			}
-			if elapsed := time.Since(start); kind == "ack" && (elapsed < 100*time.Millisecond || elapsed > 250*time.Millisecond) {
+			if elapsed := time.Since(start); kind == "ack" && (elapsed < 40*time.Millisecond || elapsed > 180*time.Millisecond) {
 				t.Fatalf("ACK delay %v", elapsed)
 			}
 			p.frame(opText, []byte(`{"t":"ok"}`))

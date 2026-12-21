@@ -34,10 +34,10 @@ const (
 	// DefaultClientRotateAfter proactively rotates before YC's 60-minute max connection TTL.
 	DefaultClientRotateAfter = 52 * time.Minute
 
-	// DefaultCoalesceWindow batches small outbound TCP writes in yc-apigw mode (~5 ms).
-	DefaultCoalesceWindow = 5 * time.Millisecond
-	// DefaultMinWriteGap enforces >= 8 ms spacing between consecutive WS frames in yc-apigw mode.
-	DefaultMinWriteGap = 8 * time.Millisecond
+	// DefaultCoalesceWindow batches small outbound TCP writes in yc-apigw mode after the first write.
+	DefaultCoalesceWindow = 2 * time.Millisecond
+	// DefaultMinWriteGap enforces >= 4 ms spacing between consecutive WS frames in yc-apigw mode.
+	DefaultMinWriteGap = 4 * time.Millisecond
 
 	// Bounded RX reorder buffer limits (sized generously for YC API GW download bursts).
 	DefaultMaxRxReorderChunks = 128
@@ -73,6 +73,7 @@ type Config struct {
 	TLSConfig          *tls.Config
 	LogFn              func(level string, msg string)
 
+	ackDelay      time.Duration
 	gapTimeout    time.Duration
 	replayTimeout time.Duration
 	txLimit       int
@@ -156,6 +157,9 @@ func Start(parentCtx context.Context, cfg Config) (*Shim, error) {
 	}
 	if cfg.RotateAfter <= 0 {
 		cfg.RotateAfter = DefaultClientRotateAfter
+	}
+	if cfg.ackDelay <= 0 {
+		cfg.ackDelay = 50 * time.Millisecond
 	}
 	if cfg.gapTimeout <= 0 {
 		cfg.gapTimeout = 1500 * time.Millisecond
@@ -365,137 +369,4 @@ func (s *Shim) acceptLoop() {
 			sess.run()
 		}()
 	}
-}
-
-func (sess *wsSession) handleRxData(seq uint64, raw []byte) error {
-	expected := sess.rxAck
-	n := uint64(len(raw))
-	end := seq + n
-	if end < seq {
-		return fmt.Errorf("WS shim RX seq overflow: seq=%d len=%d", seq, len(raw))
-	}
-
-	// Duplicate chunk completely behind expected offset.
-	if end <= expected {
-		sess.rxDupCount++
-		dups := sess.rxDupCount
-		if dups <= 5 || dups%50 == 0 {
-			sess.shim.log("WARN", fmt.Sprintf("WS shim RX duplicate dropped (seq=%d, end=%d, expected=%d, dups=%d)", seq, end, expected, dups))
-		}
-		return nil
-	}
-
-	// Partial overlap with already delivered bytes: trim prefix.
-	if seq < expected {
-		trim := expected - seq
-		raw = raw[trim:]
-		seq = expected
-		sess.rxDupCount++
-		dups := sess.rxDupCount
-		if dups <= 5 || dups%50 == 0 {
-			sess.shim.log("WARN", fmt.Sprintf("WS shim RX partial overlap trimmed (trimmed=%d, expected=%d, dups=%d)", trim, expected, dups))
-		}
-	}
-
-	// Out-of-order future chunk: store in bounded reorder buffer until gap closes.
-	if seq > expected {
-		gap := seq - expected
-		if gap > DefaultMaxRxLookahead {
-			return fmt.Errorf("WS shim RX gap exceeded lookahead (seq=%d, expected=%d, gap=%d, max=%d)",
-				seq, expected, gap, DefaultMaxRxLookahead)
-		}
-		if existing, exists := sess.rxPending[seq]; exists {
-			if len(existing) >= len(raw) {
-				sess.rxDupCount++
-				return nil
-			}
-			// Replace shorter chunk at the same offset with the longer one.
-			delta := len(raw) - len(existing)
-			if sess.rxPendingBytes+delta > DefaultMaxRxReorderBytes {
-				return fmt.Errorf("WS shim RX reorder buffer overflow (bytes=%d, add=%d, max=%d, seq=%d, expected=%d)",
-					sess.rxPendingBytes, delta, DefaultMaxRxReorderBytes, seq, expected)
-			}
-			cp := make([]byte, len(raw))
-			copy(cp, raw)
-			sess.rxPending[seq] = cp
-			sess.rxPendingBytes += delta
-		} else {
-			if len(sess.rxPending) >= DefaultMaxRxReorderChunks {
-				return fmt.Errorf("WS shim RX reorder buffer chunk limit exceeded (chunks=%d, max=%d, seq=%d, expected=%d)",
-					len(sess.rxPending), DefaultMaxRxReorderChunks, seq, expected)
-			}
-			if sess.rxPendingBytes+len(raw) > DefaultMaxRxReorderBytes {
-				return fmt.Errorf("WS shim RX reorder buffer byte limit exceeded (bytes=%d, add=%d, max=%d, seq=%d, expected=%d)",
-					sess.rxPendingBytes, len(raw), DefaultMaxRxReorderBytes, seq, expected)
-			}
-			cp := make([]byte, len(raw))
-			copy(cp, raw)
-			sess.rxPending[seq] = cp
-			sess.rxPendingBytes += len(raw)
-		}
-		sess.rxOooCount++
-		ooos := sess.rxOooCount
-		if ooos <= 5 || ooos%50 == 0 {
-			sess.shim.log("WARN", fmt.Sprintf("WS shim RX out-of-order buffered (seq=%d, expected=%d, len=%d, pending_chunks=%d, pending_bytes=%d)",
-				seq, expected, len(raw), len(sess.rxPending), sess.rxPendingBytes))
-		}
-		return nil
-	}
-
-	// Contiguous chunk (seq == expected): write to local TCP, advance ack strictly after write.
-	if err := sess.writeAllTCP(raw); err != nil {
-		return fmt.Errorf("WS shim local TCP write error: %w", err)
-	}
-	expected += uint64(len(raw))
-	sess.rxAck = expected
-
-	// Drain any contiguous (or overlapping) chunks now ready in the reorder buffer.
-	for len(sess.rxPending) > 0 {
-		found := false
-		var minSeq uint64
-		for k := range sess.rxPending {
-			if k <= expected && (!found || k < minSeq) {
-				minSeq = k
-				found = true
-			}
-		}
-		if !found {
-			break
-		}
-		chunk := sess.rxPending[minSeq]
-		delete(sess.rxPending, minSeq)
-		sess.rxPendingBytes -= len(chunk)
-
-		cEnd := minSeq + uint64(len(chunk))
-		if cEnd <= expected {
-			sess.rxDupCount++
-			continue
-		}
-		if minSeq < expected {
-			chunk = chunk[expected-minSeq:]
-			sess.rxDupCount++
-		}
-		if err := sess.writeAllTCP(chunk); err != nil {
-			return fmt.Errorf("WS shim local TCP write error: %w", err)
-		}
-		expected += uint64(len(chunk))
-		sess.rxAck = expected
-	}
-	return nil
-}
-
-func (sess *wsSession) writeAllTCP(data []byte) error {
-	if len(data) == 0 {
-		return nil
-	}
-	_ = sess.tcpConn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-	written := 0
-	for written < len(data) {
-		n, err := sess.tcpConn.Write(data[written:])
-		written += n
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }

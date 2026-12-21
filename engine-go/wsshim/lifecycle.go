@@ -161,7 +161,11 @@ func (s *wsSession) install(c *wsConn, resume bool, ack uint64) {
 	s.rejected = nil
 	s.tx.cursor = s.tx.base
 	s.lastAckSent = ack
-	s.ackAt, s.probeUntil = time.Time{}, time.Time{}
+	s.stagedAck = ack
+	s.writeAt, s.probeUntil = time.Time{}, time.Time{}
+	if ack == s.rxAck {
+		s.ackAt = time.Time{}
+	}
 	s.stallAt, s.stallProbe = time.Time{}, false
 	now := time.Now()
 	cfg := s.shim.cfg
@@ -169,13 +173,13 @@ func (s *wsSession) install(c *wsConn, resume bool, ack uint64) {
 	s.pingAt = now.Add(cfg.PingInterval)
 	if resume && cfg.Mode == ModeYcApigw {
 		if ack < s.rxAck {
-			s.ackAt = now.Add(150 * time.Millisecond)
+			s.scheduleAck(now, true)
 		}
-		if len(s.rxPending) > 0 && !s.gapReplay {
+		if len(s.rx.future) > 0 && !s.gapReplay {
 			s.gapReplay = true
 			s.gapAt = minTime(s.recoverUntil, now.Add(cfg.replayTimeout))
 		}
-		if ack == 0 && (s.tx.sent != 0 || len(s.rxPending) > 0 || s.rxAck != 0) {
+		if ack == 0 && (s.tx.sent != 0 || s.rx.highest() != 0) {
 			s.ping = true
 			s.probeUntil = minTime(s.recoverUntil, now.Add(cfg.replayTimeout))
 		}
@@ -238,8 +242,16 @@ func (s *wsSession) nextDeadline() time.Time {
 		include(s.stallAt)
 		include(s.probeUntil)
 		if !s.busy {
-			include(s.pingAt)
-			include(s.ackAt)
+			write := s.pingAt
+			if s.probeUntil.IsZero() {
+				write = minTime(write, s.ackAt)
+			}
+			if s.ping || s.pong || s.canSend() && (s.tx.cursor < s.tx.end() || s.canClose()) {
+				write = s.writeAt
+			} else if write.Before(s.writeAt) {
+				write = s.writeAt
+			}
+			include(write)
 		}
 		if s.dialCancel == nil {
 			include(s.rotateAt)
@@ -256,10 +268,44 @@ func (s *wsSession) lifecycleLoop() error {
 	s.install(initial, false, 0)
 	s.workers.Add(1)
 	go s.readLocal()
+	if s.shim.cfg.Mode == ModeYcApigw {
+		s.workers.Add(1)
+		go s.writeLocal()
+	}
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	cfg := s.shim.cfg
 	for s.ctx.Err() == nil {
+		var writer chan<- []byte
+		payload := s.nextLocal()
+		if payload != nil {
+			writer = s.toLocal
+		}
+		if s.draining {
+			if s.rxAck == s.rx.ready {
+				return nil
+			}
+			select {
+			case <-s.ctx.Done():
+				return nil
+			case writer <- payload:
+				s.rx.inFlight = true
+			case w := <-s.delivery:
+				if err := s.delivered(w); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		// Prefer a completed local write when taking an ACK snapshot.
+		select {
+		case w := <-s.delivery:
+			if err := s.delivered(w); err != nil {
+				return err
+			}
+			continue
+		default:
+		}
 		now := time.Now()
 		if err := s.checkProgress(now); err != nil {
 			return err
@@ -284,7 +330,15 @@ func (s *wsSession) lifecycleLoop() error {
 			timer.Reset(time.Until(next))
 			wake = timer.C
 		}
+		reads := s.reads
+		if len(s.rx.waiting.data) > 0 {
+			reads = nil
+		}
 		select {
+		case writer <- payload:
+			s.rx.inFlight = true
+		case w := <-s.delivery:
+			err = s.delivered(w)
 		case <-s.ctx.Done():
 			return nil
 		case <-wake:
@@ -295,7 +349,7 @@ func (s *wsSession) lifecycleLoop() error {
 				s.dialCancel() // await this generation's result before starting another dial
 			}
 			err = s.reconnect()
-		case r := <-s.reads:
+		case r := <-reads:
 			err = s.receive(r)
 		case w := <-s.writes:
 			err = s.written(w)
@@ -307,6 +361,9 @@ func (s *wsSession) lifecycleLoop() error {
 			}
 			s.localEOF = r.err != nil
 			err = s.tx.append(r.data)
+			if !s.localEOF {
+				s.localTaken <- struct{}{}
+			}
 		}
 		if err == io.EOF {
 			return nil
