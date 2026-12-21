@@ -81,8 +81,15 @@ func TestSR1Recovery(t *testing.T) {
 			p.data(n, data[n:2*n])
 			g.expectLocal(data[n:])
 			elapsed := time.Since(start)
-			if p.read("ack").Ack != 3*n {
-				t.Fatal("gap ACK")
+			// The repaired chunk may be acknowledged before the next TCP
+			// write finishes. Otherwise both writes share the final ACK.
+			ack := p.read("ack").Ack
+			if ack == 2*n {
+				t.Logf("intermediate repair ACK=%d", ack)
+				ack = p.read("ack").Ack
+			}
+			if ack != 3*n {
+				t.Fatalf("expected cumulative ACK %d, got %d", 3*n, ack)
 			}
 			p.data(n, data[n:2*n])
 			p.data(3*n, "!")

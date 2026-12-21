@@ -28,12 +28,43 @@ type rxChunk struct {
 // Gaps are described by sorted, disjoint ranges beyond ready, with no payload
 // copies for duplicates. One receive message can wait outside the ring.
 type rxQueue struct {
-	ring     []byte
-	ready    uint64
-	future   []rxRange
-	waiting  rxChunk
-	gapAckTo uint64
-	inFlight bool
+	ring    []byte
+	ready   uint64
+	future  []rxRange
+	waiting rxChunk
+	// End offsets of repaired holes, in delivery order. Several can close
+	// while one local write is blocked. Bound metadata independently of RX.
+	gapACKs       []uint64
+	urgentThrough uint64
+	inFlight      bool
+}
+
+func (q *rxQueue) markGap(end uint64) {
+	if len(q.gapACKs) == DefaultMaxRxReorderChunks || q.urgentThrough != 0 {
+		// For an unusually dense backlog, ACK each completed write after
+		// the exact markers run out, only until the last repair is delivered.
+		q.urgentThrough = end
+		return
+	}
+	q.gapACKs = append(q.gapACKs, end)
+}
+
+func (q *rxQueue) crossedGap(ack uint64) bool {
+	n := 0
+	for n < len(q.gapACKs) && q.gapACKs[n] <= ack {
+		n++
+	}
+	if n > 0 {
+		remaining := copy(q.gapACKs, q.gapACKs[n:])
+		q.gapACKs = q.gapACKs[:remaining]
+	}
+	if q.urgentThrough != 0 && len(q.gapACKs) == 0 {
+		if ack >= q.urgentThrough {
+			q.urgentThrough = 0
+		}
+		return true
+	}
+	return n > 0
 }
 
 func (q *rxQueue) pendingBytes(ack uint64) int {
@@ -155,7 +186,11 @@ func (s *wsSession) admit(seq uint64, raw []byte) error {
 		s.sr.attempts = 0
 		q.ready = merged.end
 		if last > 0 {
-			q.gapAckTo = q.ready
+			// Each previously buffered range starts exactly where a hole
+			// ends. Its own bytes may be delayed by a later TCP write.
+			for _, r := range q.future[:last] {
+				q.markGap(r.start)
+			}
 			q.future = q.future[last:]
 			if len(q.future) == 0 {
 				q.future = nil
@@ -240,10 +275,7 @@ func (s *wsSession) delivered(w localWrite) error {
 	if w.n > 0 {
 		s.rxAck += uint64(w.n)
 		now := time.Now()
-		immediate := s.rx.gapAckTo != 0 && s.rxAck >= s.rx.gapAckTo
-		if immediate {
-			s.rx.gapAckTo = 0
-		}
+		immediate := s.rx.crossedGap(s.rxAck)
 		if s.shim.cfg.Mode == ModeYcApigw {
 			s.scheduleAck(now, immediate)
 		}
