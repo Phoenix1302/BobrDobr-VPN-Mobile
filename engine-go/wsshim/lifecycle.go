@@ -288,6 +288,34 @@ func (s *wsSession) nextDeadline() time.Time {
 	return next
 }
 
+// Once either side has closed the bridge, only the local writer can make
+// progress. Finish its outstanding write and any contiguous bytes admitted
+// while the close frame was in flight. Never dispatch another WS frame here.
+func (s *wsSession) drainRX() error {
+	for s.rxAck < s.rx.ready {
+		if payload := s.nextLocal(); payload != nil {
+			select {
+			case <-s.ctx.Done():
+				return s.ctx.Err()
+			case s.toLocal <- payload:
+				s.rx.inFlight = true
+			}
+		}
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case w := <-s.delivery:
+			if err := s.delivered(w); err != nil {
+				return err
+			}
+		}
+	}
+	if len(s.rx.future) != 0 || len(s.rx.waiting.data) != 0 {
+		return s.fail(fmt.Errorf("WS shim close with RX gap (ack=%d)", s.rxAck))
+	}
+	return nil
+}
+
 func (s *wsSession) lifecycleLoop() error {
 	initial, err := s.dialOnce(s.ctx, false, 0)
 	if err != nil {
@@ -308,22 +336,6 @@ func (s *wsSession) lifecycleLoop() error {
 		payload := s.nextLocal()
 		if payload != nil {
 			writer = s.toLocal
-		}
-		if s.draining {
-			if s.rxAck == s.rx.ready {
-				return nil
-			}
-			select {
-			case <-s.ctx.Done():
-				return nil
-			case writer <- payload:
-				s.rx.inFlight = true
-			case w := <-s.delivery:
-				if err := s.delivered(w); err != nil {
-					return err
-				}
-			}
-			continue
 		}
 		// Prefer a completed local write when taking an ACK snapshot.
 		select {

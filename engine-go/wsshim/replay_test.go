@@ -6,6 +6,34 @@ import (
 	"time"
 )
 
+func TestResumeBudgetUntilConfirmed(t *testing.T) {
+	for _, frame := range []string{`{"t":"pong"}`, `{"t":"ack","ack":1}`} {
+		t.Run(frame, func(t *testing.T) {
+			deadline := time.Now().Add(time.Second)
+			s := &wsSession{
+				shim: &Shim{cfg: Config{Mode: ModeYcApigw}}, conn: &wsConn{},
+				tx:         txWindow{sent: 1, base: 1, cursor: 1},
+				probeUntil: deadline, recoverUntil: deadline,
+			}
+			if strings.Contains(frame, `"ack"`) {
+				s.tx = txWindow{sent: 1, pending: []byte("x")}
+			}
+			if err := s.receive(wsRead{conn: s.conn, opcode: opText, data: []byte(frame)}); err != nil {
+				t.Fatal(err)
+			}
+			if s.recoverUntil != deadline || s.canSend() || s.tx.base != 1 {
+				t.Fatal("unconfirmed resume reset grace, allowed sending or lost TX credit")
+			}
+			if err := s.receive(wsRead{conn: s.conn, opcode: opText, data: []byte(`{"t":"pong","ack":1}`)}); err != nil {
+				t.Fatal(err)
+			}
+			if !s.canSend() || !s.recoverUntil.IsZero() {
+				t.Fatal("valid pong did not finish recovery")
+			}
+		})
+	}
+}
+
 func TestReplayMultipleHoles(t *testing.T) {
 	g := startGateway(t, Config{}, nil)
 	p := g.next(nil, "")

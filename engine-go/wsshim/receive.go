@@ -279,7 +279,7 @@ func (s *wsSession) delivered(w localWrite) error {
 		if s.shim.cfg.Mode == ModeYcApigw {
 			s.scheduleAck(now, immediate)
 		}
-		if s.dialCancel == nil && len(s.rx.future) == 0 && s.probeUntil.IsZero() {
+		if s.canSend() && len(s.rx.future) == 0 {
 			s.recoverUntil = time.Time{}
 		}
 	}

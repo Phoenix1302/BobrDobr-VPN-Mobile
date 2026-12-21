@@ -58,7 +58,8 @@ func (s *wsSession) acceptAck(env incoming) error {
 	if s.tx.confirm(ack) {
 		s.stallAt = time.Time{}
 		s.stallProbe = false
-		if s.dialCancel == nil && len(s.rx.future) == 0 {
+		// TX credit may arrive before the pong confirming a zero-offset resume.
+		if s.canSend() && len(s.rx.future) == 0 {
 			s.recoverUntil = time.Time{}
 		}
 	}
@@ -211,6 +212,9 @@ func (s *wsSession) written(w wsWrite) error {
 		return s.reconnect()
 	}
 	if w.kind == "close" {
+		if err := s.drainRX(); err != nil {
+			return err
+		}
 		s.closedLocally = true
 		return io.EOF
 	}

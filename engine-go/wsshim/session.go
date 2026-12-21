@@ -46,7 +46,6 @@ type wsSession struct {
 	rx                            rxQueue
 	toLocal                       chan []byte
 	delivery                      chan localWrite
-	draining                      bool
 	gapAt                         time.Time
 	replayTo                      uint64 // exclusive end of known out-of-order data at resume; zero outside replay
 	sr                            selectiveRepair
@@ -259,7 +258,7 @@ func (s *wsSession) receive(r wsRead) error {
 		if s.shim.cfg.Mode == ModeYcApigw && !s.sr.offer && env.SID == s.sid && string(env.SR) == "1" {
 			s.sr.enabled = true
 		}
-		if s.dialCancel == nil && len(s.rx.future) == 0 && s.tx.base == s.tx.sent {
+		if s.canSend() && len(s.rx.future) == 0 && s.tx.base == s.tx.sent {
 			s.recoverUntil = time.Time{}
 		}
 	case "rotate":
@@ -276,10 +275,10 @@ func (s *wsSession) receive(r wsRead) error {
 			if s.tx.base < s.tx.end() && s.shim.cfg.Mode == ModeYcApigw {
 				return s.fail(errors.New("WS shim close with unconfirmed TX bytes"))
 			}
-			s.draining = s.rxAck < s.rx.ready
-			if !s.draining {
-				return io.EOF
+			if err := s.drainRX(); err != nil {
+				return err
 			}
+			return io.EOF
 		case 1011, 1012:
 			return s.fail(fmt.Errorf("WS shim upstream session ended (code=%d)", env.Code))
 		default:
