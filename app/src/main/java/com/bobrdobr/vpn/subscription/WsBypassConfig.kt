@@ -147,8 +147,8 @@ data class WsBypassConfig(
         const val DEFAULT_PING_INTERVAL_SEC = 35
         const val DEFAULT_ROTATE_TTL_SEC = 3120
         const val DEFAULT_RECONNECT_GRACE_SEC = 60
-        const val DEFAULT_COALESCE_MS_YC = 5
-        const val DEFAULT_MIN_FRAME_GAP_MS_YC = 8
+        const val DEFAULT_COALESCE_MS_YC = 2
+        const val DEFAULT_MIN_FRAME_GAP_MS_YC = 4
         const val DEFAULT_COALESCE_MS_RAW_WS = 0
         const val DEFAULT_MIN_FRAME_GAP_MS_RAW_WS = 0
 

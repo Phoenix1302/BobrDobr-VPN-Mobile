@@ -98,6 +98,29 @@ class WsBypassConfigTest {
     }
 
     @Test
+    fun ycPacingDefaultsWhenSubscriptionOmitsBothFields() {
+        val json = """
+            {
+              "status": "active",
+              "user": { "username": "demo", "expires_at": "2030-01-01T00:00:00" },
+              "server": { "host": "vpn.example.com", "app_version": "1.5.0" },
+              "connections": [],
+              "ws_bypass": {
+                "enabled": true,
+                "mode": "yc-apigw",
+                "ws_url": "wss://ws.example.com/ws",
+                "auth_secret": "test-only-subscription-secret"
+              }
+            }
+        """.trimIndent()
+        val info = SubscriptionParser.parse(json, "https://vpn.example.com/api/v1/sub/test")
+        assertNull(info.wsBypassError)
+        assertTrue(info.wsBypass.enabled)
+        assertEquals(2, info.wsBypass.coalesceMs)
+        assertEquals(4, info.wsBypass.minFrameGapMs)
+    }
+
+    @Test
     fun rawWsModeUsesZeroPacingDefaultsAnd32KiBChunk() {
         val secret = "raw-ws-utf8-secret-012345"
         val json = """
