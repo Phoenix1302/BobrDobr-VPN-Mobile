@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terminal
@@ -76,8 +75,6 @@ import org.bobrdobr.vpn.core.logger.DebugLogger
 import org.bobrdobr.vpn.core.logger.DiagnosticDumpManager
 import org.bobrdobr.vpn.core.logger.LogEntry
 import org.bobrdobr.vpn.core.logger.LogLevel
-import com.bobrdobr.vpn.network.BypassMode
-import com.bobrdobr.vpn.network.NetworkEnvState
 import com.bobrdobr.vpn.ui.theme.BackgroundCard
 import com.bobrdobr.vpn.ui.theme.BackgroundCardActive
 import com.bobrdobr.vpn.ui.theme.BackgroundMain
@@ -93,7 +90,6 @@ import com.bobrdobr.vpn.ui.theme.TextSecondary
 import com.bobrdobr.vpn.ui.theme.neonGlow
 import com.bobrdobr.vpn.update.AppUpdateManager
 import com.bobrdobr.vpn.update.UpdateState
-import com.bobrdobr.vpn.ui.viewmodel.MainViewModel
 
 /**
  * DiagnosticsScreen: Cyberpunk developer and diagnostics screen.
@@ -102,7 +98,6 @@ import com.bobrdobr.vpn.ui.viewmodel.MainViewModel
  */
 @Composable
 fun DiagnosticsScreen(
-    viewModel: MainViewModel,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -110,15 +105,6 @@ fun DiagnosticsScreen(
     val clipboardManager = LocalClipboardManager.current
     val isDebugMode by DebugLogger.isDebugModeEnabled.collectAsStateWithLifecycle()
     val logs by DebugLogger.logsFlow.collectAsStateWithLifecycle()
-    val wsBypassEnabled by viewModel.wsBypassEnabled.collectAsStateWithLifecycle()
-    val isWsBypassAvailable by viewModel.isWsBypassAvailable.collectAsStateWithLifecycle()
-    val wsBypassConfigError by viewModel.wsBypassConfigError.collectAsStateWithLifecycle()
-    val bypassMode by viewModel.bypassMode.collectAsStateWithLifecycle()
-    val networkEnvState by viewModel.networkEnvState.collectAsStateWithLifecycle()
-    val vpnState by viewModel.vpnState.collectAsStateWithLifecycle()
-    val isTunnelActive = vpnState is org.bobrdobr.vpn.core.model.VpnState.Connected ||
-        vpnState is org.bobrdobr.vpn.core.model.VpnState.Connecting ||
-        vpnState is org.bobrdobr.vpn.core.model.VpnState.Reconnecting
 
     val updateManager = remember { AppUpdateManager.getInstance(context) }
     val includePrereleases by updateManager.includePrereleases.collectAsStateWithLifecycle()
@@ -640,228 +626,6 @@ fun DiagnosticsScreen(
                 ) {
                     items(logs, key = { it.id }) { log ->
                         TerminalLogLine(log = log)
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(20.dp))
-
-        // Section 6: Experimental Features (Preview)
-        DiagnosticsSectionHeader(title = "ЭКСПЕРИМЕНТАЛЬНЫЕ ФУНКЦИИ")
-
-        DiagnosticsCard {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(NeonPurple.copy(alpha = 0.15f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Science,
-                                contentDescription = null,
-                                tint = NeonPurple,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(10.dp))
-
-                        Text(
-                            text = "Лаборатория инноваций",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.Bold,
-                                color = TextPrimary,
-                                fontSize = 14.sp
-                            )
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(NeonPurple.copy(alpha = 0.18f))
-                            .border(1.dp, NeonPurple, RoundedCornerShape(6.dp))
-                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = "PREVIEW",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = NeonPurple,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 9.5.sp
-                            )
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = "Тестирование дополнительных режимов подключения перед выпуском в стабильную ветку.",
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp
-                    )
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-                HorizontalDivider(color = CardBorder.copy(alpha = 0.6f), thickness = 1.dp)
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "Режим обхода ограничений",
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontWeight = FontWeight.Bold,
-                            color = if (bypassMode != BypassMode.OFF) TextPrimary else TextSecondary,
-                            fontSize = 13.5.sp
-                        )
-                    )
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Text(
-                        text = when {
-                            !isWsBypassAvailable && !wsBypassConfigError.isNullOrBlank() ->
-                                "Недоступен: $wsBypassConfigError"
-                            !isWsBypassAvailable && bypassMode == BypassMode.ON ->
-                                "Обязательный резервный канал недоступен. Измените режим для прямого подключения."
-                            !isWsBypassAvailable ->
-                                "Недоступен для текущей подписки. Подключения выполняются напрямую."
-                            bypassMode == BypassMode.AUTO ->
-                                "Автоматически определяет ограничения сети и предлагает резервный канал при недоступности прямого подключения."
-                            bypassMode == BypassMode.ON ->
-                                "Всегда используется резервный канал. Доступен только OpenConnect."
-                            else ->
-                                "Отключён. Все подключения выполняются напрямую."
-                        },
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            color = when {
-                                !isWsBypassAvailable && !wsBypassConfigError.isNullOrBlank() -> NeonAmber
-                                !isWsBypassAvailable -> TextMuted
-                                bypassMode != BypassMode.OFF -> NeonPurple
-                                else -> TextMuted
-                            },
-                            fontSize = 11.5.sp,
-                            lineHeight = 15.sp
-                        )
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    // Three-state segmented selector: Авто / Вкл / Выкл
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isWsBypassAvailable) BackgroundCardActive else BackgroundCardActive.copy(alpha = 0.45f))
-                            .border(1.dp, CardBorder.copy(alpha = if (isWsBypassAvailable) 0.8f else 0.4f), RoundedCornerShape(10.dp))
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        BypassMode.entries.forEach { mode ->
-                            val selected = bypassMode == mode
-                            val accent = when (mode) {
-                                BypassMode.AUTO -> NeonCyan
-                                BypassMode.ON -> NeonPurple
-                                BypassMode.OFF -> TextSecondary
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (selected) accent.copy(alpha = 0.22f) else Color.Transparent)
-                                    .border(
-                                        width = if (selected) 1.dp else 0.dp,
-                                        color = if (selected) accent.copy(alpha = 0.7f) else Color.Transparent,
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-                                    .clickable(enabled = isWsBypassAvailable || mode != BypassMode.ON) { viewModel.setBypassMode(mode, context) }
-                                    .padding(vertical = 9.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = mode.label,
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        color = if (selected) accent else TextMuted.copy(alpha = if (isWsBypassAvailable) 1f else 0.5f),
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 12.5.sp
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (isWsBypassAvailable && bypassMode == BypassMode.AUTO) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    val (envText, envColor) = when (networkEnvState) {
-                        NetworkEnvState.CHECKING -> "Сеть: выполняется проверка..." to NeonCyan
-                        NetworkEnvState.NORMAL -> "Сеть: прямое подключение доступно" to NeonEmerald
-                        NetworkEnvState.RESTRICTED -> "Сеть: обнаружены ограничения" to NeonAmber
-                        NetworkEnvState.OFFLINE -> "Сеть: нет связи" to NeonRed
-                        NetworkEnvState.UNKNOWN -> "Сеть: не проверялась" to TextMuted
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(envColor.copy(alpha = 0.1f))
-                            .border(0.5.dp, envColor.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = envText,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = envColor,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Medium
-                            ),
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (!isTunnelActive && networkEnvState != NetworkEnvState.CHECKING) {
-                            Text(
-                                text = "Проверить",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    color = NeonCyan,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable { viewModel.recheckNetworkEnvironment(context) }
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                } else if (wsBypassEnabled) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(NeonPurple.copy(alpha = 0.1f))
-                            .border(0.5.dp, NeonPurple.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 7.dp)
-                    ) {
-                        Text(
-                            text = "Резервный канал активен • Доступен только OpenConnect",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = NeonPurple,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        )
                     }
                 }
             }
