@@ -76,10 +76,7 @@ func TestPausedWriter(t *testing.T) {
 			}
 			q := g.next(p, "0")
 			q.SetDeadline(time.Now().Add(8 * time.Second))
-			if q.read("ping").Ack != 0 {
-				t.Fatal("probe ACK crossed blocked write")
-			}
-			q.send(Envelope{Type: "pong", Seq: n})
+			q.send(Envelope{Type: "pong", Seq: n, SR: 1})
 			q.data(0, string(data[:MaxRawChunkSize]))
 			q.data(n-15, string(data[n-15:])+"tail")
 			q.send(Envelope{Type: "ping"})
@@ -220,6 +217,11 @@ func TestBidirectionalWindows(t *testing.T) {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
 			g := startGateway(t, Config{}, nil)
 			p := g.next(nil, "")
+			if width > 1 {
+				p.send(Envelope{Type: "pong", SR: 1})
+			} else {
+				p.send(Envelope{Type: "pong"})
+			}
 			const size = 8192
 			const total = 96 * size
 			src := make([]byte, total*2)
@@ -236,7 +238,7 @@ func TestBidirectionalWindows(t *testing.T) {
 			read := func() {
 				op, b, err := serverReadMaskedFrame(p.rw)
 				var e Envelope
-				if err != nil || op != opText || json.Unmarshal(b, &e) != nil || e.Ack < ack || e.Ack > total {
+				if err != nil || op != opText || json.Unmarshal(b, &e) != nil || e.Type == "nack" || e.Ack < ack || e.Ack > total {
 					t.Fatalf("bad response: %v", err)
 				}
 				ack = e.Ack

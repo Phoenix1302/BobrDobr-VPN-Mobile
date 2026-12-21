@@ -80,6 +80,15 @@ func (g *gateway) next(previous *peer, ack string) *peer {
 			g.t.Fatalf("invalid CONNECT identity or offset, expected ack=%s", ack)
 		}
 		_ = p.SetDeadline(time.Now().Add(3 * time.Second))
+		if g.shim.cfg.Mode == ModeYcApigw {
+			offer := p.read("ping")
+			if ack == "" {
+				ack = "0"
+			}
+			if offer.SR != 1 || fmt.Sprint(offer.Ack) != ack {
+				g.t.Fatal("missing SR1 offer or incorrect resume position")
+			}
+		}
 		return p
 	case <-time.After(3 * time.Second):
 		g.t.Fatalf("missing CONNECT: %s", g.shim.LastError())
@@ -268,7 +277,6 @@ func TestZeroResumeRequiresConsistentPosition(t *testing.T) {
 			p.expectData(0, "abcd")
 			p.send(Envelope{Type: "rotate", Code: 1012, Ack: 2})
 			q := g.next(p, "0")
-			q.read("ping")
 			q.send(Envelope{Type: "pong", Ack: ack})
 			if ack == 0 {
 				g.expectClosed(2)
@@ -295,7 +303,6 @@ func TestAmbiguousZeroResume(t *testing.T) {
 	p.expectData(0, "abcd")
 	_ = p.Close()
 	q := g.next(p, "0")
-	q.read("ping")
 	q.send(Envelope{Type: "pong"})
 	g.expectClosed(2)
 	if !strings.Contains(g.shim.LastError(), "offset zero") {

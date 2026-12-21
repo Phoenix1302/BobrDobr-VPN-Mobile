@@ -8,6 +8,15 @@ import (
 
 type rxRange struct{ start, end uint64 }
 
+// ready includes the prefix borrowed by the TCP writer. Only a later
+// accepted range proves a hole; neither rxAck nor a pong's seq does.
+func (q *rxQueue) firstGap() rxRange {
+	if len(q.future) == 0 || q.future[0].start <= q.ready {
+		return rxRange{}
+	}
+	return rxRange{q.ready, q.future[0].start}
+}
+
 type rxChunk struct {
 	seq  uint64
 	data []byte
@@ -140,6 +149,10 @@ func (s *wsSession) admit(seq uint64, raw []byte) error {
 		}
 	}
 	if merged.start == q.ready {
+		// Advancing the contiguous prefix invalidates the previous request,
+		// even for a partial repair. Do not extend the reconnect deadline.
+		s.sr.next = time.Time{}
+		s.sr.attempts = 0
 		q.ready = merged.end
 		if last > 0 {
 			q.gapAckTo = q.ready
@@ -164,8 +177,14 @@ func (s *wsSession) admit(seq uint64, raw []byte) error {
 		q.future[first] = merged
 		s.rxOooCount++
 	}
-	if len(q.future) > 0 && s.gapAt.IsZero() && s.conn != nil {
-		s.gapAt = time.Now().Add(s.shim.cfg.gapTimeout)
+	if len(q.future) > 0 && s.conn != nil && !s.gapReplay {
+		if s.gapAt.IsZero() {
+			now := time.Now()
+			s.gapAt = now.Add(s.shim.cfg.gapTimeout)
+			s.sr.next = now.Add(repairDelay)
+		} else if s.sr.attempts == 0 && s.sr.next.IsZero() {
+			s.sr.next = time.Now().Add(repairDelay)
+		}
 	}
 	return nil
 }

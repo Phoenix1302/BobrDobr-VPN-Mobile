@@ -49,6 +49,7 @@ type wsSession struct {
 	draining                      bool
 	gapAt                         time.Time
 	gapReplay                     bool
+	sr                            selectiveRepair
 
 	tx                  txWindow
 	probeUntil, stallAt time.Time
@@ -73,6 +74,8 @@ type wsWrite struct {
 	conn     *wsConn
 	kind     string
 	ack, end uint64
+	offer    bool
+	gap      rxRange
 	err      error
 }
 
@@ -191,13 +194,14 @@ func (s *wsSession) fail(err error) error {
 
 // Pointer fields distinguish a missing offset from a legitimate zero.
 type incoming struct {
-	Type  string  `json:"t"`
-	SID   string  `json:"sid"`
-	Seq   *uint64 `json:"seq"`
-	Ack   *uint64 `json:"ack"`
-	Code  int     `json:"code"`
-	Data  string  `json:"d"`
-	Error string  `json:"error"`
+	SR    json.RawMessage `json:"sr"`
+	Type  string          `json:"t"`
+	SID   string          `json:"sid"`
+	Seq   *uint64         `json:"seq"`
+	Ack   *uint64         `json:"ack"`
+	Code  int             `json:"code"`
+	Data  string          `json:"d"`
+	Error string          `json:"error"`
 }
 
 func (s *wsSession) receive(r wsRead) error {
@@ -251,6 +255,10 @@ func (s *wsSession) receive(r wsRead) error {
 	case "ping":
 		s.pong = true
 	case "pong":
+		// An ordinary pong (including W=1) never revokes an earlier offer.
+		if s.shim.cfg.Mode == ModeYcApigw && !s.sr.offer && env.SID == s.sid && string(env.SR) == "1" {
+			s.sr.enabled = true
+		}
 		if s.dialCancel == nil && len(s.rx.future) == 0 && s.tx.base == s.tx.sent {
 			s.recoverUntil = time.Time{}
 		}

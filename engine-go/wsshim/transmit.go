@@ -65,6 +65,15 @@ func (s *wsSession) acceptAck(env incoming) error {
 	return nil
 }
 
+// A repair request carries no ACK or upload cursor. In particular, a
+// gap starting at zero must not disappear through omitempty.
+type repairRequest struct {
+	Type string `json:"t"`
+	SID  string `json:"sid"`
+	From uint64 `json:"gap_from"`
+	To   uint64 `json:"gap_to"`
+}
+
 const ackThreshold = 64 * 1024
 
 func (s *wsSession) scheduleAck(now time.Time, immediate bool) {
@@ -116,8 +125,15 @@ func (s *wsSession) dispatch(now time.Time) {
 		s.pong = false
 	case s.ping || !now.Before(s.pingAt):
 		w.kind = "ping"
+		w.offer, s.sr.offer = s.sr.offer, false
 		s.ping = false
 		s.pingAt = now.Add(s.shim.cfg.PingInterval)
+	case due(now, s.repairDeadline()):
+		// Choose the live range only after pacing, never queue a stale
+		// request behind a busy writer. ACK scheduling stays independent.
+		w.kind = "nack"
+		w.gap = s.rx.firstGap()
+		w.ack = s.lastAckSent
 	case seq < s.tx.end() && s.canSend():
 		w.kind = "data"
 		data = s.tx.pending[seq-s.tx.base:]
@@ -133,7 +149,7 @@ func (s *wsSession) dispatch(now time.Time) {
 	}
 	s.busy = true
 	s.stagedAck = w.ack
-	if w.ack == s.rxAck {
+	if w.kind != "nack" && w.ack == s.rxAck {
 		s.ackAt = time.Time{}
 	}
 	s.workers.Add(1)
@@ -160,7 +176,17 @@ func (s *wsSession) writeFrame(w wsWrite, seq uint64, data []byte) error {
 		}
 		return nil
 	}
+	if w.kind == "nack" {
+		frame, err := json.Marshal(repairRequest{Type: w.kind, SID: s.sid, From: w.gap.start, To: w.gap.end})
+		if err != nil {
+			return err
+		}
+		return w.conn.WriteText(frame)
+	}
 	env := Envelope{Type: w.kind, SID: s.sid, Seq: seq, Ack: w.ack}
+	if w.offer {
+		env.SR = 1
+	}
 	if w.kind == "data" {
 		env.Data = base64.StdEncoding.EncodeToString(data)
 	} else if w.kind == "close" {
@@ -192,10 +218,22 @@ func (s *wsSession) written(w wsWrite) error {
 			s.recoverUntil = time.Time{}
 		}
 	}
-	s.lastAckSent = w.ack
+	now := time.Now()
 	if s.shim.cfg.Mode == ModeYcApigw {
-		s.writeAt = time.Now().Add(s.shim.cfg.MinWriteGap)
+		s.writeAt = now.Add(s.shim.cfg.MinWriteGap)
 	}
+	if w.kind == "nack" {
+		// A repair or the original may arrive before WriteText returns.
+		if gap := s.rx.firstGap(); gap.end > gap.start && gap.start == w.gap.start {
+			s.sr.attempts++
+			s.sr.next = time.Time{}
+			if s.sr.attempts == 1 {
+				s.sr.next = now.Add(repairRetry)
+			}
+		}
+		return nil
+	}
+	s.lastAckSent = w.ack
 	if w.ack == s.rxAck {
 		s.ackAt = time.Time{}
 	}

@@ -8,6 +8,26 @@ import (
 	"time"
 )
 
+const (
+	repairDelay = 100 * time.Millisecond
+	repairRetry = 300 * time.Millisecond
+)
+
+// The owner tracks a hole even before negotiation so a late pong does
+// not restart the 100 ms wait. Only repairDeadline arms a wakeup.
+type selectiveRepair struct {
+	offer, enabled bool
+	attempts       int
+	next           time.Time
+}
+
+func (s *wsSession) repairDeadline() time.Time {
+	if !s.sr.enabled || s.conn == nil || !s.canSend() || s.gapReplay || s.gapAt.IsZero() || s.rx.firstGap() == (rxRange{}) {
+		return time.Time{}
+	}
+	return s.sr.next
+}
+
 type dialResult struct {
 	conn *wsConn
 	ack  uint64
@@ -83,6 +103,7 @@ func (s *wsSession) reconnect() error {
 	if s.conn != nil {
 		_ = s.conn.Close()
 		s.conn = nil
+		s.sr = selectiveRepair{}
 	}
 	if s.blocked() {
 		return s.rejectionError(s.rejected)
@@ -157,7 +178,9 @@ func (s *wsSession) install(c *wsConn, resume bool, ack uint64) {
 		_ = s.conn.Close()
 	}
 	s.conn = c
-	s.busy, s.ping, s.pong = false, false, false
+	s.sr = selectiveRepair{offer: s.shim.cfg.Mode == ModeYcApigw}
+	// The same ping doubles as the existing zero-position resume probe.
+	s.busy, s.ping, s.pong = false, s.sr.offer, false
 	s.rejected = nil
 	s.tx.cursor = s.tx.base
 	s.lastAckSent = ack
@@ -245,6 +268,7 @@ func (s *wsSession) nextDeadline() time.Time {
 			write := s.pingAt
 			if s.probeUntil.IsZero() {
 				write = minTime(write, s.ackAt)
+				write = minTime(write, s.repairDeadline())
 			}
 			if s.ping || s.pong || s.canSend() && (s.tx.cursor < s.tx.end() || s.canClose()) {
 				write = s.writeAt

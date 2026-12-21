@@ -48,6 +48,7 @@ const (
 
 // Envelope represents the JSON message format used in yc-apigw mode.
 type Envelope struct {
+	SR   int    `json:"sr,omitempty"`
 	Type string `json:"t"`
 	SID  string `json:"sid"`
 	Seq  uint64 `json:"seq"`
