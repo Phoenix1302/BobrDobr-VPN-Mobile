@@ -78,24 +78,27 @@ object NetworkAccessDetector {
     private val REFERENCE_HOSTS = listOf("ya.ru", "yandex.ru")
     private const val REFERENCE_PORT = 443
 
-    fun getActivePhysicalNetwork(context: Context): Network? {
+    private fun findPhysicalNetwork(
+        context: Context,
+        accepts: (NetworkCapabilities) -> Boolean
+    ): Network? {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
-        val active = cm.activeNetwork
-        if (active != null) {
-            val caps = cm.getNetworkCapabilities(active)
-            if (caps != null &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            ) {
-                return active
-            }
+        fun matches(network: Network): Boolean {
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) && accepts(caps)
         }
-        return cm.allNetworks.firstOrNull { net ->
-            val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-        }
+        return cm.activeNetwork?.takeIf(::matches) ?: cm.allNetworks.firstOrNull(::matches)
     }
+
+    fun getActivePhysicalNetwork(context: Context): Network? = findPhysicalNetwork(context) { true }
+
+    // A restricted network may still reach the VPN even if Android's validation fails.
+    fun hasInternet(context: Context, afterConnectFailure: Boolean = false): Boolean =
+        findPhysicalNetwork(context) { caps ->
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) &&
+                (!afterConnectFailure || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+        } != null
 
     fun getActivePhysicalNetworkHandle(context: Context): Long? {
         return getActivePhysicalNetwork(context)?.networkHandle

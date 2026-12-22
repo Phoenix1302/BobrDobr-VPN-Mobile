@@ -95,6 +95,7 @@ fun BobrDobrMainApp(
 
     val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
     val bypassOfferReason by viewModel.bypassOfferDialog.collectAsStateWithLifecycle()
+    val noInternetDialog by viewModel.noInternetDialog.collectAsStateWithLifecycle()
     val activity = context as? Activity
 
     val bypassVpnPrepareLauncher = rememberLauncherForActivityResult(
@@ -248,6 +249,41 @@ fun BobrDobrMainApp(
                                 text = dismissLabel,
                                 color = TextSecondary
                             )
+                        }
+                    }
+                )
+            }
+
+            if (noInternetDialog) {
+                AlertDialog(
+                    onDismissRequest = { viewModel.dismissNoInternetDialog() },
+                    shape = RoundedCornerShape(20.dp),
+                    containerColor = BackgroundCard,
+                    titleContentColor = TextPrimary,
+                    textContentColor = TextSecondary,
+                    title = {
+                        Text(
+                            text = "Нет подключения к интернету",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = "Проверьте подключение к Wi‑Fi или мобильной сети и попробуйте снова.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = { viewModel.dismissNoInternetDialog() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = NeonCyan,
+                                contentColor = BackgroundMain
+                            ),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("ОК", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 )

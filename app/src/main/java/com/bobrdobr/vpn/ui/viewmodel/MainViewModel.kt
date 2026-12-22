@@ -127,6 +127,10 @@ class MainViewModel : ViewModel() {
     private val _bypassOfferDialog = MutableStateFlow<BypassOfferReason?>(null)
     val bypassOfferDialog: StateFlow<BypassOfferReason?> = _bypassOfferDialog.asStateFlow()
 
+    private val _noInternetDialog = MutableStateFlow(false)
+    val noInternetDialog: StateFlow<Boolean> = _noInternetDialog.asStateFlow()
+    private var manualConnectPending = false
+
     private var appContext: Context? = null
     private var lastProbeResult: NetworkProbeResult? = null
     private var probeJob: Job? = null
@@ -238,22 +242,24 @@ class MainViewModel : ViewModel() {
         viewModelScope.launch {
             var prevState: VpnState = vpnState.value
             vpnState.collect { state ->
+                val wasManualConnect = manualConnectPending
+                if (state !is VpnState.Connecting) manualConnectPending = false
                 if (state is VpnState.Disconnected && prevState !is VpnState.Disconnected) {
                     if (_bypassMode.value == BypassMode.AUTO && _bypassSessionActive.value) {
                         _bypassSessionActive.value = false
                         updateEffectiveBypassFlag(reconnectIfActive = false, context = appContext)
                     }
                 }
-                if (state is VpnState.Error && state != prevState) {
+                if (state is VpnState.Error && state != prevState && shouldProbeAfterError(state)) {
                     val appCtx = appContext
-                    if (appCtx != null &&
-                        _isWsBypassAvailable.value &&
-                        _bypassMode.value == BypassMode.AUTO &&
-                        !_wsBypassEnabled.value &&
-                        hasOpenConnectServer() &&
-                        shouldProbeAfterError(state)
-                    ) {
-                        runNetworkProbe(appCtx, showOfferOnRestricted = true)
+                    if (appCtx != null) {
+                        val canOfferBypass = _isWsBypassAvailable.value && _bypassMode.value == BypassMode.AUTO &&
+                            !_wsBypassEnabled.value && hasOpenConnectServer()
+                        if (canOfferBypass) {
+                            runNetworkProbe(appCtx, showOfferOnRestricted = true, notifyIfOffline = wasManualConnect)
+                        } else if (wasManualConnect) {
+                            ensureInternetForConnection(appCtx, afterConnectFailure = true)
+                        }
                     }
                 }
                 prevState = state
@@ -292,15 +298,21 @@ class MainViewModel : ViewModel() {
         return nonNetworkMarkers.none { msg.contains(it) }
     }
 
-    private fun runNetworkProbe(context: Context, showOfferOnRestricted: Boolean) {
+    private fun runNetworkProbe(context: Context, showOfferOnRestricted: Boolean, notifyIfOffline: Boolean = false) {
         if (isTunnelActive()) return
         if (_servers.value.isEmpty()) return
+        val stateAtStart = vpnState.value
         probeJob?.cancel()
         probeJob = viewModelScope.launch {
             _networkEnvState.value = NetworkEnvState.CHECKING
             val result = NetworkAccessDetector.probe(context, _servers.value, _selectedServer.value)
             lastProbeResult = result
             _networkEnvState.value = result.state
+            // An old probe must not open a dialog over a newer connection attempt.
+            if (showOfferOnRestricted && (manualConnectPending || vpnState.value !== stateAtStart)) return@launch
+            if (notifyIfOffline && result.state == NetworkEnvState.OFFLINE) {
+                ensureInternetForConnection(context, afterConnectFailure = true)
+            }
             if (result.state == NetworkEnvState.NORMAL) {
                 declinedBypassForNetHandle = null
                 if (_bypassMode.value == BypassMode.AUTO && _bypassSessionActive.value && !isTunnelActive()) {
@@ -349,6 +361,7 @@ class MainViewModel : ViewModel() {
         val targetCandidate = pendingServerForOffer ?: _selectedServer.value
         pendingServerForOffer = null
         _bypassOfferDialog.value = null
+        if (!ensureInternetForConnection(context)) return
 
         _bypassSessionActive.value = true
         _wsBypassEnabled.value = true
@@ -371,7 +384,7 @@ class MainViewModel : ViewModel() {
         if (prepareIntent != null && launchVpnPrepare != null) {
             launchVpnPrepare(prepareIntent)
         } else {
-            connectDirectly(context)
+            startTunnel(context, manual = true)
         }
     }
 
@@ -390,6 +403,7 @@ class MainViewModel : ViewModel() {
         declinedBypassForNetHandle = NetworkAccessDetector.getActivePhysicalNetworkHandle(context)
 
         if (reason == BypassOfferReason.PRECHECK) {
+            if (!ensureInternetForConnection(context)) return
             if (targetCandidate != null && targetCandidate != EMPTY_SERVER) {
                 _selectedServer.value = targetCandidate
                 prefs?.edit()?.putString(KEY_SELECTED_SERVER_ID, targetCandidate.id)?.apply()
@@ -398,7 +412,7 @@ class MainViewModel : ViewModel() {
             if (prepareIntent != null && launchVpnPrepare != null) {
                 launchVpnPrepare(prepareIntent)
             } else {
-                connectDirectly(context)
+                startTunnel(context, manual = true)
             }
         }
     }
@@ -426,11 +440,12 @@ class MainViewModel : ViewModel() {
         prefs?.edit()?.putString(KEY_SELECTED_SERVER_ID, server.id)?.apply()
         if (context != null && prevServer.id != server.id && isTunnelActive()) {
             org.bobrdobr.vpn.core.logger.DebugLogger.i("MainViewModel", "Active tunnel detected while switching to '${server.name}'. Reconnecting...")
-            connectDirectly(context)
+            startTunnel(context, manual = false)
         }
     }
 
     fun connectToServer(context: Context, server: ServerProfile, launchVpnPrepare: ((Intent) -> Unit)? = null) {
+        if (!ensureInternetForConnection(context)) return
         if (_wsBypassEnabled.value && server.protocol != VpnProtocol.OPENCONNECT) {
             Toast.makeText(context, "В режиме обхода доступен только протокол OpenConnect", Toast.LENGTH_SHORT).show()
             return
@@ -446,7 +461,7 @@ class MainViewModel : ViewModel() {
         if (prepareIntent != null && launchVpnPrepare != null) {
             launchVpnPrepare(prepareIntent)
         } else {
-            connectDirectly(context)
+            startTunnel(context, manual = true)
         }
     }
 
@@ -490,7 +505,7 @@ class MainViewModel : ViewModel() {
             }
             if (reconnectIfActive && context != null && isTunnelActive()) {
                 if (_selectedServer.value != EMPTY_SERVER && _selectedServer.value.protocol == VpnProtocol.OPENCONNECT) {
-                    connectDirectly(context)
+                    startTunnel(context, manual = false)
                 } else {
                     VpnTunnelService.stop(context)
                 }
@@ -508,7 +523,7 @@ class MainViewModel : ViewModel() {
     fun restartTunnelIfActive(context: Context) {
         if (isTunnelActive() && _selectedServer.value != EMPTY_SERVER && _selectedServer.value.serverAddress.isNotBlank()) {
             org.bobrdobr.vpn.core.logger.DebugLogger.i("MainViewModel", "Tunnel restart requested with updated routing parameters...")
-            connectDirectly(context)
+            startTunnel(context, manual = false)
         }
     }
 
@@ -572,9 +587,11 @@ class MainViewModel : ViewModel() {
     fun toggleVpn(context: Context, launchVpnPrepare: (Intent) -> Unit) {
         when (vpnState.value) {
             is VpnState.Connected, is VpnState.Connecting, is VpnState.Reconnecting -> {
+                manualConnectPending = false
                 VpnTunnelService.stop(context)
             }
             is VpnState.Disconnected, is VpnState.Error -> {
+                if (!ensureInternetForConnection(context)) return
                 if (_selectedServer.value == EMPTY_SERVER || _selectedServer.value.serverAddress.isBlank()) {
                     Toast.makeText(context, "Сначала добавьте шлюз или активируйте подписку", Toast.LENGTH_SHORT).show()
                     return
@@ -600,7 +617,7 @@ class MainViewModel : ViewModel() {
                 if (prepareIntent != null) {
                     launchVpnPrepare(prepareIntent)
                 } else {
-                    connectDirectly(context)
+                    startTunnel(context, manual = true)
                 }
             }
             is VpnState.Disconnecting -> {}
@@ -612,6 +629,15 @@ class MainViewModel : ViewModel() {
      * Enforces DNS servers from config (for server-side domain routing) with fallback.
      */
     fun connectDirectly(context: Context) {
+        // The network can disappear while the system VPN consent dialog is open.
+        if (!ensureInternetForConnection(context)) {
+            onBypassVpnPrepareCancelled()
+            return
+        }
+        startTunnel(context, manual = true)
+    }
+
+    private fun startTunnel(context: Context, manual: Boolean) {
         if (_selectedServer.value == EMPTY_SERVER || _selectedServer.value.serverAddress.isBlank()) {
             Toast.makeText(context, "Выберите шлюз или подключите подписку", Toast.LENGTH_SHORT).show()
             return
@@ -653,7 +679,18 @@ class MainViewModel : ViewModel() {
             wsBypassConfig = wsCfg
         )
 
+        manualConnectPending = manual
         VpnTunnelService.start(context, config)
+    }
+
+    fun dismissNoInternetDialog() {
+        _noInternetDialog.value = false
+    }
+
+    private fun ensureInternetForConnection(context: Context, afterConnectFailure: Boolean = false): Boolean {
+        if (NetworkAccessDetector.hasInternet(context, afterConnectFailure)) return true
+        _noInternetDialog.value = true
+        return false
     }
 
     /**
